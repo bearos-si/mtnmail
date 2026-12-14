@@ -1,0 +1,113 @@
+import type { DnsProviderName } from "./dns-provider.js";
+
+export type CredentialField = {
+  name: "username" | "token" | "secret";
+  label: string;
+  secret: boolean;
+};
+
+/** One way a provider accepts a DNS write. `api` is the current scheme. `classic` is an older key pair the same API still accepts. */
+export type CredentialScheme = {
+  action: "dns-api" | "dns-login";
+  title: string;
+  fields: CredentialField[];
+};
+
+export type ProviderGuide = {
+  provider: DnsProviderName;
+  label: string;
+  /** Page that creates the credential. */
+  signInUrl: string;
+  /** How that page is labeled on the button. */
+  signInLabel: string;
+  /** Official instructions for the credential. */
+  docUrl: string;
+  docLabel: string;
+  steps: string[];
+  /** Shown once. These APIs reject the password that opens the provider website. */
+  passwordNote: string;
+  schemes: CredentialScheme[];
+};
+
+const token = (label: string): CredentialField => ({ name: "token", label, secret: true });
+
+export const providerGuides: Record<DnsProviderName, ProviderGuide> = {
+  namecom: {
+    provider: "namecom",
+    label: "Name.com",
+    signInUrl: "https://www.name.com/account/settings/api",
+    signInLabel: "Sign in at Name.com",
+    docUrl: "https://docs.name.com/guides/getting-started",
+    docLabel: "Name.com API token guide",
+    steps: [
+      "Sign in at Name.com and open Account Settings, then Security, then API Tokens.",
+      "Create a production token and copy the API username with it.",
+      "If two-factor authentication is on, turn on name.com API Access on that Security page.",
+    ],
+    passwordNote: "Name.com's DNS API takes the API username and token. The website password stays at Name.com.",
+    schemes: [
+      {
+        action: "dns-api",
+        title: "API username and token",
+        fields: [
+          { name: "username", label: "API username", secret: false },
+          token("API token"),
+        ],
+      },
+    ],
+  },
+  hostinger: {
+    provider: "hostinger",
+    label: "Hostinger",
+    signInUrl: "https://hpanel.hostinger.com/",
+    signInLabel: "Sign in at Hostinger",
+    docUrl: "https://www.hostinger.com/support/10840865-what-is-hostinger-api/",
+    docLabel: "How to create a Hostinger API token",
+    steps: [
+      "Sign in to the Hostinger dashboard.",
+      "Open API under Dev tools, then API tokens, then New token.",
+      "Name the token, choose an expiration, and generate it. Copy it on that screen.",
+    ],
+    passwordNote: "Hostinger's DNS API takes this bearer token. The dashboard password stays at Hostinger.",
+    schemes: [
+      {
+        action: "dns-api",
+        title: "API token",
+        fields: [token("API token")],
+      },
+    ],
+  },
+  godaddy: {
+    provider: "godaddy",
+    label: "GoDaddy",
+    signInUrl: "https://developer.godaddy.com/en/personal-access-token",
+    signInLabel: "Sign in at GoDaddy",
+    docUrl: "https://developer.godaddy.com/en/docs/api-users/auth/how-to",
+    docLabel: "GoDaddy authentication guide",
+    steps: [
+      "Sign in on the GoDaddy personal access token page and generate a token.",
+      "Allow Domains read (domains.domain:read) and DNS update (domains.dns:update).",
+      "Copy the token. GoDaddy shows it once.",
+    ],
+    passwordNote: "GoDaddy's DNS API takes the personal access token, or the older key and secret. The website password stays at GoDaddy.",
+    schemes: [
+      {
+        action: "dns-api",
+        title: "Personal access token",
+        fields: [token("Personal access token")],
+      },
+      {
+        action: "dns-login",
+        title: "Classic key and secret",
+        fields: [
+          { name: "username", label: "API key", secret: false },
+          { name: "secret", label: "API secret", secret: true },
+        ],
+      },
+    ],
+  },
+};
+
+export function providerGuide(provider: DnsProviderName): ProviderGuide {
+  return providerGuides[provider];
+}

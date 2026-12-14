@@ -1,0 +1,27 @@
+[Unit]
+Description=Mtnmail community Stalwart
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mtnmail
+Group=mtnmail
+WorkingDirectory=/var/lib/mtnmail-stalwart
+EnvironmentFile=/etc/mtnmail/stalwart.env
+ExecStart=/opt/mtnmail/bin/stalwart --config=/var/lib/mtnmail-stalwart/config.json
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+# Public SMTP is accepted by mtnmail-smtp.service and forwarded here.
+# This process stays on loopback so it cannot open its own session to Brevo.
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=127.0.0.0/8
+IPAddressAllow=::1/128
+# The outbound gate is on this address. Stalwart refuses a relay whose address is loopback.
+IPAddressAllow=10.128.0.2
+
+[Install]
+WantedBy=multi-user.target

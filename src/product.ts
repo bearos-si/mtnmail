@@ -1,0 +1,332 @@
+import { randomToken } from "./crypto.js";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type pg from "pg";
+import { acceptStripeEvent, applyStripeEvent, BillingError, hasActiveSubscription, readSubscription, startCheckout } from "./billing.js";
+import type { Config } from "./config.js";
+import { createIdentityClient, IdentityError } from "./identity.js";
+import { usageForMailbox } from "./quota.js";
+import { openSession, publicCookie, readSession } from "./sessions.js";
+import { usersPage, type AccountView } from "./site.js";
+import { AppError, authenticateAdmin, capacity, createApiKey, createDomain, createMailbox, deleteMailbox, getDomain, linkIdentityAdmin, listDomains, listMailboxes, recordsFor, registerAdmin, removeDomain, requireOpenSignup, revokeApiKey, setApiAccess, setMailboxPassword, signupIsOpen } from "./service.js";
+
+function asApp(error: unknown): never {
+  if (error instanceof IdentityError || error instanceof BillingError) throw new AppError(error.status, error.message);
+  throw error;
+}
+
+async function admin(db: pg.Pool, request: FastifyRequest) {
+  return readSession(db, "admin", request.cookies.mtnmail_admin);
+}
+
+function field(body: unknown, key: string): string {
+  if (!body || typeof body !== "object") return "";
+  const value = (body as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : "";
+}
+
+export async function registerProduct(app: FastifyInstance, db: pg.Pool, config: Config): Promise<void> {
+  await app.register(async (scoped) => {
+    scoped.removeContentTypeParser("application/json");
+    scoped.addContentTypeParser("application/json", { parseAs: "buffer" }, (_request, body, done) => done(null, body));
+    scoped.post("/webhooks/stripe", async (request, reply) => receiveStripe(db, config, request, reply));
+    scoped.post("/internal/stripe/webhook", async (request, reply) => receiveStripe(db, config, request, reply));
+  });
+
+  const verificationReturn = new URL("/users?view=signin", config.publicOrigin).href;
+  const authPage = async (reply: FastifyReply, view: AccountView, email: string, error: string, notice: string, status = 200) => {
+    const nonce = randomToken(16);
+    if (config.identity) reply.setCookie("mtnmail_nonce", nonce, { ...publicCookie(config.publicOrigin), maxAge: 600 });
+    return reply.code(status).type("text/html").send(usersPage({
+      account: null,
+      view,
+      email,
+      stripeEnabled: Boolean(config.stripe),
+      passwordReset: Boolean(config.identity),
+      error,
+      notice,
+      signupOpen: await signupIsOpen(db, config),
+      googleClientId: config.identity?.googleClientId ?? null,
+      nonce,
+    }));
+  };
+
+  app.get("/admin", async (_request, reply) => reply.redirect("/users"));
+
+  app.get("/users", async (request, reply) => {
+    const session = await admin(db, request);
+    const params = new URL(request.url, config.publicOrigin).searchParams;
+    const error = params.get("error")?.slice(0, 300) ?? "";
+    const resetSent = params.get("reset") === "sent" || params.get("billing") === "reset";
+    const account = session?.adminId
+      ? (await db.query<{ email: string; identity_subject: string | null; email_verified: boolean }>(
+          "SELECT email, identity_subject, email_verified FROM admins WHERE id = $1", [session.adminId],
+        )).rows[0]
+      : undefined;
+    const needsEmailVerification = Boolean(config.identity && account?.identity_subject && !account.email_verified);
+    if (!session?.adminId || !account || (needsEmailVerification && params.get("view") === "signin")) {
+      const view = params.get("view") === "signup" ? "signup" : params.get("view") === "reset" && config.identity ? "reset" : "signin";
+      const notice = resetSent
+        ? "If an account uses that email address, we’ve sent a password reset link."
+        : needsEmailVerification ? "After opening the verification link, sign in to finish setting up your account." : "";
+      return authPage(reply, view, account?.email ?? "", error, notice);
+    }
+
+    const [domains, mailboxes, subscription] = await Promise.all([
+      listDomains(db, session.adminId),
+      db.query<{ n: number }>("SELECT count(*)::int AS n FROM mailboxes WHERE admin_id = $1 AND status = 'active'", [session.adminId]),
+      config.stripe ? readSubscription(db, session.adminId) : null,
+    ]);
+    const notice = params.get("billing") === "success"
+      ? hasActiveSubscription(subscription, config.stripe?.mode) ? "Your billing setup is complete. You can create a mailbox." : "We’re waiting for payment setup to be confirmed. Refresh this page in a moment."
+      : params.get("billing") === "canceled" ? "Checkout was canceled. You can restart it from your domain page."
+        : params.get("billing") === "error" ? "Could not open Checkout. Try again from your domain page." : "";
+    return reply.type("text/html").send(usersPage({
+      account: { email: account.email, csrf: session.csrf, domains: domains.map((domain) => ({ ...domain, ownershipVerified: Boolean(domain.ownership_verified_at) })), mailboxCount: mailboxes.rows[0]?.n ?? 0, subscription, needsEmailVerification },
+      view: "signin",
+      email: "",
+      stripeEnabled: Boolean(config.stripe),
+      passwordReset: Boolean(config.identity),
+      error,
+      notice,
+      signupOpen: false,
+      googleClientId: null,
+      nonce: "",
+      domainName: params.get("domain")?.slice(0, 253),
+    }));
+  });
+
+  app.post("/users/session", async (request, reply) => {
+    const email = field(request.body, "email");
+    const password = field(request.body, "password");
+    const signup = field(request.body, "mode") === "signup";
+    try {
+      if (signup) {
+        if (config.identity) {
+          await requireOpenSignup(db, config);
+          const identity = createIdentityClient(config.identity);
+          const tokens = await identity.password(email, password, true);
+          const claim = await identity.claims(tokens.idToken);
+          if (!claim.emailVerified) await identity.sendVerification(tokens.idToken, verificationReturn);
+          const account = await linkIdentityAdmin(db, claim, config);
+          const session = await openSession(db, "admin", { adminId: account.id });
+          reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
+          return reply.redirect("/users");
+        }
+        const created = await registerAdmin(db, email, password, config);
+        const session = await openSession(db, "admin", { adminId: created.id });
+        reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
+        return reply.redirect("/users");
+      }
+      try {
+        const existing = await authenticateAdmin(db, email, password);
+        const session = await openSession(db, "admin", { adminId: existing.id });
+        reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
+        return reply.redirect("/users");
+      } catch (localError) {
+        if (!config.identity) throw localError;
+        const identity = createIdentityClient(config.identity);
+        const tokens = await identity.password(email, password, false);
+        const claim = await identity.claims(tokens.idToken);
+        const account = await linkIdentityAdmin(db, claim, config);
+        const session = await openSession(db, "admin", { adminId: account.id });
+        reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
+        return reply.redirect("/users");
+      }
+    } catch (error) {
+      const known = error instanceof AppError || error instanceof IdentityError;
+      const message = known ? error.message : signup ? "Could not create your account. Try again." : "Could not sign in. Try again.";
+      return authPage(reply, signup ? "signup" : "signin", email, message, "", known ? error.status : 500);
+    }
+  });
+
+  app.post("/users/reset", async (request, reply) => {
+    if (!config.identity) return reply.redirect("/users");
+    const email = field(request.body, "email");
+    try {
+      await createIdentityClient(config.identity).resetPassword(email, config.publicOrigin);
+    } catch (error) {
+      const message = error instanceof IdentityError ? error.message : "Could not send a password reset link. Try again.";
+      return authPage(reply, "reset", email, message, "", error instanceof IdentityError ? error.status : 500);
+    }
+    return reply.redirect("/users?reset=sent");
+  });
+
+  app.post("/admin/password", async (request, reply) => {
+    if (!config.identity) throw new AppError(503, "Google sign-in is not configured.");
+    const identity = createIdentityClient(config.identity);
+    const email = field(request.body, "email");
+    const password = field(request.body, "password");
+    const signup = field(request.body, "mode") === "signup";
+    try {
+      if (signup) await requireOpenSignup(db, config);
+      const tokens = await identity.password(email, password, signup);
+      const claim = await identity.claims(tokens.idToken);
+      if (signup && !claim.emailVerified) await identity.sendVerification(tokens.idToken, verificationReturn);
+      const account = await linkIdentityAdmin(db, claim, config);
+      const session = await openSession(db, "admin", { adminId: account.id });
+      reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
+      return reply.redirect("/users");
+    } catch (error) {
+      asApp(error);
+    }
+  });
+
+  app.post("/admin/google", async (request, reply) => {
+    if (!config.identity) return reply.code(503).send({ error: "Google sign-in is not configured." });
+    const nonce = request.cookies.mtnmail_nonce ?? "";
+    const identity = createIdentityClient(config.identity);
+    try {
+      const tokens = await identity.google(field(request.body, "credential"), nonce, config.publicOrigin);
+      const claim = await identity.claims(tokens.idToken);
+      const account = await linkIdentityAdmin(db, claim, config);
+      const session = await openSession(db, "admin", { adminId: account.id });
+      reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
+      return { ok: true };
+    } catch (error) {
+      const status = error instanceof AppError || error instanceof IdentityError ? error.status : 500;
+      const message = status === 500 ? "Google sign-in could not be completed." : error instanceof Error ? error.message : "Google sign-in could not be completed.";
+      return reply.code(status).send({ error: message });
+    }
+  });
+
+  app.post("/admin/reset", async (request, reply) => {
+    if (!config.identity) throw new AppError(503, "Google sign-in is not configured.");
+    try {
+      await createIdentityClient(config.identity).resetPassword(field(request.body, "email"), config.publicOrigin);
+    } catch (error) {
+      asApp(error);
+    }
+    return reply.redirect("/admin?billing=reset");
+  });
+
+  app.post("/admin/checkout", async (request, reply) => {
+    const session = await admin(db, request);
+    if (!session?.adminId) return reply.redirect("/users");
+    if (!config.stripe) throw new AppError(503, "Billing is unavailable.");
+    if (field(request.body, "csrf") !== session.csrf) throw new AppError(403, "The form expired. Reload the page.");
+    const domainId = field(request.body, "domainId");
+    const domain = domainId ? await getDomain(db, session.adminId, domainId) : null;
+    if (domain && !domain.ownership_verified_at) return reply.redirect(`/domains/${domain.id}`);
+    const returnPath = domain ? `/domains/${domain.id}` : "/users";
+    const row = await db.query<{ email: string }>("SELECT email FROM admins WHERE id = $1", [session.adminId]);
+    try {
+      const url = await startCheckout(db, config.stripe, config.publicOrigin, session.adminId, row.rows[0]?.email ?? "", returnPath);
+      return reply.redirect(url);
+    } catch (error) {
+      if (!(error instanceof BillingError)) throw error;
+      return reply.redirect(`${returnPath}?billing=error`);
+    }
+  });
+
+  app.post("/v1/domains", async (request) => {
+    const session = await requireJsonAdmin(db, request);
+    const domain = await createDomain(db, session.adminId!, field(request.body, "name"), config);
+    return { id: domain.id, name: domain.name, state: domain.state, records: await recordsFor(db, domain) };
+  });
+
+  app.get("/v1/domains/:id", async (request) => {
+    const session = await requireAdminSession(db, request);
+    const domain = await getDomain(db, session.adminId!, (request.params as { id: string }).id);
+    const role = await db.query("SELECT recipient, from_address, subject, created_at FROM service_messages WHERE domain_id = $1 ORDER BY created_at DESC LIMIT 20", [domain.id]);
+    return { ...domain, records: await recordsFor(db, domain), mailboxes: await listMailboxes(db, session.adminId!, domain.id), roleMail: role.rows };
+  });
+
+  app.delete("/v1/domains/:id", async (request) => {
+    const session = await requireJsonAdmin(db, request);
+    await removeDomain(db, session.adminId!, (request.params as { id: string }).id, config);
+    return { ok: true };
+  });
+
+  app.post("/v1/domains/:id/mailboxes", async (request) => {
+    const session = await requireJsonAdmin(db, request);
+    const mailbox = await createMailbox(db, session.adminId!, (request.params as { id: string }).id, field(request.body, "local"), field(request.body, "password"), config);
+    return mailbox;
+  });
+
+  app.post("/v1/mailboxes/:id/password", async (request) => {
+    const session = await requireJsonAdmin(db, request);
+    await setMailboxPassword(db, session.adminId!, (request.params as { id: string }).id, field(request.body, "password"), config);
+    return { ok: true };
+  });
+
+  app.delete("/v1/mailboxes/:id", async (request) => {
+    const session = await requireJsonAdmin(db, request);
+    await deleteMailbox(db, session.adminId!, (request.params as { id: string }).id, config);
+    return { ok: true };
+  });
+
+  app.post("/v1/mailboxes/:id/api-keys", async (request) => {
+    const session = await requireJsonAdmin(db, request);
+    return createApiKey(db, { adminId: session.adminId! }, (request.params as { id: string }).id);
+  });
+
+  app.post("/v1/mailboxes/:id/api-access", async (request) => {
+    const session = await requireJsonAdmin(db, request);
+    const access = field(request.body, "access") === "locked" ? "locked" : "allowed";
+    await setApiAccess(db, session.adminId!, (request.params as { id: string }).id, access);
+    return { access };
+  });
+
+  app.delete("/v1/api-keys/:id", async (request) => {
+    const session = await requireJsonAdmin(db, request);
+    await revokeApiKey(db, { adminId: session.adminId! }, (request.params as { id: string }).id);
+    return { ok: true };
+  });
+
+  app.post("/v1/me/api-keys", async (request) => {
+    const session = await readSession(db, "mailbox", request.cookies.mtnmail_mail);
+    if (!session?.mailboxId) throw new AppError(401, "Sign in to the mailbox first.");
+    return createApiKey(db, { mailboxId: session.mailboxId }, session.mailboxId);
+  });
+
+  app.delete("/v1/me/api-keys/:id", async (request) => {
+    const session = await readSession(db, "mailbox", request.cookies.mtnmail_mail);
+    if (!session?.mailboxId) throw new AppError(401, "Sign in to the mailbox first.");
+    await revokeApiKey(db, { mailboxId: session.mailboxId }, (request.params as { id: string }).id);
+    return { ok: true };
+  });
+
+  app.get("/v1/usage", async (request) => {
+    const session = await requireAdminSession(db, request);
+    const boxes = await db.query<{ id: string; address: string }>("SELECT id, address FROM mailboxes WHERE admin_id = $1 AND status = 'active'", [session.adminId]);
+    const rows = [];
+    for (const box of boxes.rows) rows.push({ address: box.address, ...(await usageForMailbox(db, box.id)) });
+    return { mailboxes: rows };
+  });
+
+  app.get("/v1/capacity", async (request) => {
+    await requireAdminSession(db, request);
+    const room = await capacity(db);
+    return {
+      tight: room.tight,
+      full: room.full,
+      notice: room.full ? "New addresses are paused because the server is full." : room.tight ? "Mtnmail is close to capacity. New addresses may be paused." : null,
+    };
+  });
+}
+
+async function receiveStripe(db: pg.Pool, config: Config, request: FastifyRequest, reply: FastifyReply) {
+  if (!config.stripe) return reply.code(503).send({ error: "Stripe is not configured." });
+  const payload = request.body instanceof Buffer ? request.body : Buffer.from("");
+  try {
+    const event = acceptStripeEvent(config.stripe.webhookSecret, payload, request.headers["stripe-signature"] as string | undefined, config.stripe.mode);
+    await applyStripeEvent(db, config.stripe, event);
+    return { received: true };
+  } catch (error) {
+    asApp(error);
+  }
+}
+
+async function requireAdminSession(db: pg.Pool, request: FastifyRequest) {
+  const session = await admin(db, request);
+  if (!session?.adminId) throw new AppError(401, "Sign in to the admin account first.");
+  return session;
+}
+
+async function requireJsonAdmin(db: pg.Pool, request: FastifyRequest) {
+  const session = await requireAdminSession(db, request);
+  const header = request.headers["x-mtnmail-csrf"];
+  if (header !== session.csrf && field(request.body, "csrf") !== session.csrf) throw new AppError(403, "The form expired. Reload the page.");
+  return session;
+}
+

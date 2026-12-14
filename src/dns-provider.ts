@@ -1,0 +1,325 @@
+import { Resolver } from "node:dns/promises";
+import type { DnsRecord } from "./records.js";
+
+export type DnsProviderName = "namecom" | "hostinger" | "godaddy";
+
+export type DnsCredential =
+  | { method: "api"; provider: "namecom"; username: string; token: string }
+  | { method: "api"; provider: "hostinger" | "godaddy"; token: string }
+  | { method: "login"; provider: "namecom"; username: string; secret: string }
+  | { method: "login"; provider: "godaddy"; username: string; secret: string };
+
+export type DnsTransport = (input: {
+  method: "GET" | "PUT" | "POST" | "DELETE";
+  url: string;
+  headers: Record<string, string>;
+  body?: string;
+}) => Promise<{ status: number; body: string }>;
+
+type ZoneRow = { id?: string; type: string; host: string; value: string };
+
+const PROVIDERS: Array<{ provider: DnsProviderName; pattern: RegExp }> = [
+  { provider: "namecom", pattern: /(^|\.)name\.com$/ },
+  { provider: "hostinger", pattern: /(^|\.)(hostinger\.com|dns-parking\.com)$/ },
+  { provider: "godaddy", pattern: /(^|\.)domaincontrol\.com$/ },
+];
+
+export function providerLabel(provider: DnsProviderName | null): string {
+  if (provider === "namecom") return "Name.com";
+  if (provider === "hostinger") return "Hostinger";
+  if (provider === "godaddy") return "GoDaddy";
+  return "another DNS host";
+}
+
+export function detectDnsProvider(nameservers: string[]): DnsProviderName | null {
+  const names = nameservers.map((name) => name.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean);
+  if (!names.length) return null;
+  const matched = new Set<DnsProviderName>();
+  for (const name of names) {
+    const provider = PROVIDERS.find((item) => item.pattern.test(name))?.provider ?? null;
+    if (!provider) return null;
+    matched.add(provider);
+  }
+  return matched.size === 1 ? [...matched][0]! : null;
+}
+
+const PUBLIC_DNS = ["8.8.8.8", "1.1.1.1"];
+
+/** Resolvers on this host can be the cloud metadata server, which lags public DNS. */
+export function publicResolver(): Resolver {
+  const resolver = new Resolver();
+  resolver.setServers(PUBLIC_DNS);
+  return resolver;
+}
+
+export async function lookupNameservers(domain: string): Promise<string[]> {
+  const resolver = publicResolver();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pending = resolver.resolveNs(domain).then((names) => names, () => [] as string[]);
+  try {
+    const names = await Promise.race([
+      pending,
+      new Promise<string[]>((resolve) => {
+        timer = setTimeout(() => {
+          resolver.cancel();
+          resolve([]);
+        }, 5000);
+      }),
+    ]);
+    return names.map((name) => name.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean).sort();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function publishDnsRecords(input: {
+  zone: string;
+  credential: DnsCredential;
+  records: DnsRecord[];
+  transport?: DnsTransport;
+}): Promise<{ written: number }> {
+  const zone = input.zone.trim().toLowerCase().replace(/\.$/, "");
+  const provider = input.credential.provider;
+  const transport = input.transport ?? liveDnsTransport;
+  const headers = providerHeaders(input.credential);
+  const existing = await readZone(transport, provider, zone, headers);
+  const desired = applyPlan(existing, input.records, zone);
+  const touched = changedGroups(existing, desired);
+  if (!touched.length) return { written: 0 };
+  await writeGroups(transport, provider, zone, headers, existing, desired, touched);
+  return { written: touched.length };
+}
+
+function providerHeaders(credential: DnsCredential): Record<string, string> {
+  const headers = { accept: "application/json", "content-type": "application/json" };
+  if (credential.provider === "namecom") {
+    const secret = credential.method === "api" ? credential.token : credential.secret;
+    rejectHeaderValue(credential.username);
+    rejectHeaderValue(secret);
+    return { ...headers, authorization: `Basic ${Buffer.from(`${credential.username}:${secret}`).toString("base64")}` };
+  }
+  if (credential.method === "login" && credential.provider === "godaddy") {
+    rejectHeaderValue(credential.username);
+    rejectHeaderValue(credential.secret);
+    return { ...headers, authorization: `sso-key ${credential.username}:${credential.secret}` };
+  }
+  if (credential.method !== "api") throw new Error("Hostinger accepts an API token, not a website password.");
+  rejectHeaderValue(credential.token);
+  return { ...headers, authorization: `Bearer ${credential.token}` };
+}
+
+function rejectHeaderValue(value: string): void {
+  if (!value.trim() || /[\r\n]/.test(value)) throw new Error("The DNS credential was rejected.");
+}
+
+async function readZone(transport: DnsTransport, provider: DnsProviderName, zone: string, headers: Record<string, string>): Promise<ZoneRow[]> {
+  const url = provider === "namecom"
+    ? `https://api.name.com/v4/domains/${encodeURIComponent(zone)}/records?perPage=1000&page=1`
+    : provider === "hostinger"
+      ? `https://developers.hostinger.com/api/dns/v1/zones/${encodeURIComponent(zone)}`
+      : `https://api.godaddy.com/v1/domains/${encodeURIComponent(zone)}/records`;
+  const response = await call(transport, { method: "GET", url, headers });
+  return normalizeZone(response.body, zone);
+}
+
+async function writeGroups(
+  transport: DnsTransport,
+  provider: DnsProviderName,
+  zone: string,
+  headers: Record<string, string>,
+  existing: ZoneRow[],
+  desired: ZoneRow[],
+  touched: string[],
+): Promise<void> {
+  const ttl = provider === "godaddy" ? 600 : 300;
+  for (const key of touched) {
+    const [type, host] = key.split("|") as [string, string];
+    const rows = desired.filter((record) => record.type === type && record.host === host);
+    if (provider === "namecom") {
+      const base = `https://api.name.com/v4/domains/${encodeURIComponent(zone)}/records`;
+      const stale = existing.filter((record) => record.type === type && record.host === host && record.id && !rows.some((row) => row.value === record.value));
+      for (const record of stale) {
+        await call(transport, { method: "DELETE", url: `${base}/${encodeURIComponent(record.id!)}`, headers });
+      }
+      for (const row of rows) {
+        if (existing.some((item) => item.type === row.type && item.host === row.host && item.value === row.value)) continue;
+        const priority = type === "MX" ? mxPriority(row.value) : undefined;
+        await call(transport, {
+          method: "POST",
+          url: base,
+          headers,
+          body: JSON.stringify({
+            host: host === "@" ? "" : host,
+            type,
+            answer: type === "MX" ? mxTarget(row.value) : row.value,
+            ttl,
+            ...(priority === undefined ? {} : { priority }),
+          }),
+        });
+      }
+      continue;
+    }
+    if (provider === "hostinger") {
+      await call(transport, {
+        method: "PUT",
+        url: `https://developers.hostinger.com/api/dns/v1/zones/${encodeURIComponent(zone)}`,
+        headers,
+        body: JSON.stringify({
+          overwrite: true,
+          zone: [{
+            name: host,
+            type,
+            ttl,
+            records: rows.map((row) => (type === "MX"
+              ? { content: mxTarget(row.value), priority: mxPriority(row.value) }
+              : { content: row.value })),
+          }],
+        }),
+      });
+      continue;
+    }
+    await call(transport, {
+      method: "PUT",
+      url: `https://api.godaddy.com/v1/domains/${encodeURIComponent(zone)}/records/${encodeURIComponent(type)}/${encodeURIComponent(host)}`,
+      headers,
+      body: JSON.stringify(rows.map((row) => ({
+        data: type === "MX" ? mxTarget(row.value) : row.value,
+        ttl,
+        ...(type === "MX" ? { priority: mxPriority(row.value) } : {}),
+      }))),
+    });
+  }
+}
+
+function applyPlan(existing: ZoneRow[], incoming: DnsRecord[], zone: string): ZoneRow[] {
+  let desired = existing.map((record) => ({ ...record }));
+  for (const record of incoming) {
+    if (record.type !== "MX" && record.type !== "TXT" && record.type !== "CNAME") continue;
+    const host = relativeHost(record.host, zone);
+    const value = cleanValue(record.type, record.value);
+    if (!value) continue;
+    if (record.type === "MX") {
+      desired = desired.filter((item) => !(item.type === "MX" && item.host === host));
+    } else if (record.type === "TXT" && isSpf(value)) {
+      desired = desired.filter((item) => !(item.type === "TXT" && item.host === host && isSpf(item.value)));
+    } else if (record.type === "TXT" && isDmarc(value)) {
+      desired = desired.filter((item) => !(item.type === "TXT" && item.host === host && isDmarc(item.value)));
+    } else if (desired.some((item) => item.type === record.type && item.host === host && item.value === value)) {
+      continue;
+    }
+    desired.push({ type: record.type, host, value });
+  }
+  return desired;
+}
+
+function isSpf(value: string): boolean {
+  return value.trim().toLowerCase().startsWith("v=spf1");
+}
+
+function isDmarc(value: string): boolean {
+  return value.trim().toLowerCase().startsWith("v=dmarc1");
+}
+
+function mxPriority(value: string): number {
+  const match = /^(\d+)\s+/.exec(value.trim());
+  return match ? Number(match[1]) : 10;
+}
+
+function mxTarget(value: string): string {
+  return value.trim().replace(/^\d+\s+/, "").replace(/\.$/, "");
+}
+
+function changedGroups(before: ZoneRow[], after: ZoneRow[]): string[] {
+  const keys = new Set([...before, ...after].map((record) => `${record.type}|${record.host}`));
+  return [...keys].filter((key) => {
+    const [type, host] = key.split("|");
+    const left = before.filter((record) => record.type === type && record.host === host).map((record) => record.value).sort();
+    const right = after.filter((record) => record.type === type && record.host === host).map((record) => record.value).sort();
+    return left.join("\n") !== right.join("\n");
+  });
+}
+
+function relativeHost(host: string, zone: string): string {
+  const name = host.trim().toLowerCase().replace(/\.$/, "");
+  if (name === "" || name === "@" || name === zone) return "@";
+  if (name.endsWith(`.${zone}`)) return name.slice(0, -(zone.length + 1));
+  return name;
+}
+
+function cleanValue(type: string, value: string): string {
+  let text = value.trim();
+  if ((type === "TXT" || type === "CNAME") && text.length >= 2 && text.startsWith('"') && text.endsWith('"')) text = text.slice(1, -1).trim();
+  if (type === "CNAME") text = text.replace(/\.$/, "");
+  return text;
+}
+
+function normalizeZone(body: string, zone: string): ZoneRow[] {
+  let payload: unknown = {};
+  try {
+    payload = body.trim() ? JSON.parse(body) : {};
+  } catch {
+    throw new Error("The DNS provider rejected the record update.");
+  }
+  return extractRows(payload).flatMap((row) => {
+    const type = String(row.type ?? "").toUpperCase();
+    if (type !== "TXT" && type !== "CNAME" && type !== "MX") return [];
+    const host = relativeHost(String(row.host ?? row.name ?? "@"), zone);
+    const raw = String(row.value ?? row.answer ?? row.data ?? row.content ?? "");
+    const value = type === "MX" && row.priority !== undefined ? `${row.priority} ${cleanValue("CNAME", raw)}` : cleanValue(type, raw);
+    if (!value) return [];
+    return [{ id: row.id === undefined ? undefined : String(row.id), type, host, value }];
+  });
+}
+
+function extractRows(payload: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(payload)) return payload.filter((row): row is Record<string, unknown> => !!row && typeof row === "object");
+  if (!payload || typeof payload !== "object") return [];
+  const root = payload as Record<string, unknown>;
+  if (Array.isArray(root.records)) return root.records.filter((row): row is Record<string, unknown> => !!row && typeof row === "object");
+  const groups = Array.isArray(root.zone) ? root.zone : [];
+  const rows: Array<Record<string, unknown>> = [];
+  for (const group of groups) {
+    if (!group || typeof group !== "object") continue;
+    const item = group as Record<string, unknown>;
+    const nested = Array.isArray(item.records) ? item.records : [];
+    for (const record of nested) {
+      if (!record || typeof record !== "object") continue;
+      const content = (record as Record<string, unknown>).content;
+      rows.push({ type: item.type, host: item.name, value: content, priority: (record as Record<string, unknown>).priority });
+    }
+  }
+  return rows;
+}
+
+async function call(transport: DnsTransport, input: { method: "GET" | "PUT" | "POST" | "DELETE"; url: string; headers: Record<string, string>; body?: string }): Promise<{ status: number; body: string }> {
+  let response: { status: number; body: string };
+  try {
+    response = await transport(input);
+  } catch {
+    throw new Error("The DNS provider could not be reached.");
+  }
+  if (response.status === 401 || response.status === 403) throw new Error("The DNS provider rejected the credential.");
+  if (response.status === 404) throw new Error("The DNS zone was not found.");
+  if (response.status < 200 || response.status >= 300) throw new Error("The DNS provider rejected the record update.");
+  return response;
+}
+
+async function liveDnsTransport(input: {
+  method: "GET" | "PUT" | "POST" | "DELETE";
+  url: string;
+  headers: Record<string, string>;
+  body?: string;
+}): Promise<{ status: number; body: string }> {
+  const allowed = input.url.startsWith("https://api.name.com/")
+    || input.url.startsWith("https://developers.hostinger.com/")
+    || input.url.startsWith("https://api.godaddy.com/");
+  if (!allowed) throw new Error("The DNS provider could not be reached.");
+  const response = await fetch(input.url, {
+    method: input.method,
+    redirect: "error",
+    signal: AbortSignal.timeout(20_000),
+    headers: input.headers,
+    body: input.body,
+  });
+  return { status: response.status, body: (await response.text()).slice(0, 200_000) };
+}
