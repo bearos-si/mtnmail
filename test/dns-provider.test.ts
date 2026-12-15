@@ -11,7 +11,7 @@ test("nameservers identify Name.com, Hostinger, and GoDaddy", () => {
   assert.equal(detectDnsProvider(["ns1.name.com", "ns1.domaincontrol.com"]), null);
 });
 
-test("publishing replaces the old SPF and MX and does not keep the credential", async () => {
+test("publishing merges the existing SPF senders and switches MX", async () => {
   const calls: Array<{ method: string; url: string; authorization: string; body?: string }> = [];
   const transport: DnsTransport = async (input) => {
     calls.push({ method: input.method, url: input.url, authorization: input.headers.authorization ?? "", body: input.body });
@@ -29,7 +29,7 @@ test("publishing replaces the old SPF and MX and does not keep the credential", 
   ];
   const result = await publishDnsRecords({
     zone: "asdfs.site",
-    credential: { method: "login", provider: "godaddy", username: "api-key", secret: "api-secret" },
+    credential: { method: "classic", provider: "godaddy", username: "api-key", secret: "api-secret" },
     records,
     transport,
   });
@@ -40,7 +40,7 @@ test("publishing replaces the old SPF and MX and does not keep the credential", 
   assert.match(mx?.body ?? "", /mx\.mtnmail\.test/);
   assert.doesNotMatch(mx?.body ?? "", /old\.example/);
   assert.match(txt?.body ?? "", /include:spf\.brevo\.com/);
-  assert.doesNotMatch(txt?.body ?? "", /_spf\.example\.net/);
+  assert.match(txt?.body ?? "", /_spf\.example\.net/);
 });
 
 test("a republish keeps Brevo's DMARC and drops a second DMARC", async () => {

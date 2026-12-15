@@ -73,6 +73,11 @@ export async function mailboxServer(db: Db, config: Pick<Config, "stalwart"> | u
   return { config: config.stalwart, accountId };
 }
 
+export async function mailboxSenderName(db: Db, mailboxId: string): Promise<string> {
+  const result = await db.query<{ sender_name: string | null }>("SELECT sender_name FROM mailboxes WHERE id = $1", [mailboxId]);
+  return result.rows[0]?.sender_name ?? "";
+}
+
 function jmapMessage(item: JmapMail, folder: string): StoredMessage {
   const text = item.textBody?.map(({ partId }) => item.bodyValues?.[partId]?.value ?? "").join("\n").trim();
   return {
@@ -190,7 +195,8 @@ export async function createEvent(db: pg.Pool, mailboxId: string, title: string,
 export async function saveDraft(db: pg.Pool, mailboxId: string, from: string, to: string, subject: string, text: string, config?: Pick<Config, "stalwart">): Promise<string> {
   const server = await mailboxServer(db, config, mailboxId);
   if (server) {
-    const message = composeMail(from, to.split(/[, ]+/).filter(Boolean), subject, text, true);
+    const senderName = await mailboxSenderName(db, mailboxId);
+    const message = composeMail(from, to.split(/[, ]+/).filter(Boolean), subject, text, { allowEmptyRecipients: true, senderName });
     return `jmap:${await createJmapDraft(server.config, server.accountId, message.raw)}`;
   }
   const result = await db.query<{ id: string }>(

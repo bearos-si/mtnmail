@@ -46,13 +46,15 @@ export function brevoDomainAlreadyExists(status: number, body: string): boolean 
   return status === 404 && /already exists/i.test(body);
 }
 
-export async function registerSenderDomain(apiKey: string, domain: string): Promise<BrevoDomainState> {
+export async function registerSenderDomain(apiKey: string, domain: string): Promise<BrevoDomainState & { created: boolean }> {
   const created = await apiRaw(apiKey, "POST", "/v3/senders/domains", JSON.stringify({ name: domain }));
   if (created.status !== 200 && created.status !== 201) {
-    if (brevoDomainAlreadyExists(created.status, created.body)) return readDomain(apiKey, domain, "");
+    if (brevoDomainAlreadyExists(created.status, created.body)) return { ...await readDomain(apiKey, domain, ""), created: false };
     throw new BrevoFailure("Brevo did not accept the domain.");
   }
-  return readDomain(apiKey, domain, created.body);
+  const records = mapBrevoDns(readJson(created.body));
+  if (records.length) return { authenticated: false, verified: false, records, created: true };
+  return { ...await readDomain(apiKey, domain, ""), created: true };
 }
 
 export async function authenticateSenderDomain(apiKey: string, domain: string): Promise<BrevoDomainState> {

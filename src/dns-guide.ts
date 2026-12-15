@@ -8,7 +8,7 @@ export type CredentialField = {
 
 /** One way a provider accepts a DNS write. `api` is the current scheme. `classic` is an older key pair the same API still accepts. */
 export type CredentialScheme = {
-  action: "dns-api" | "dns-login";
+  action: "dns-api" | "dns-api-classic";
   title: string;
   fields: CredentialField[];
 };
@@ -24,6 +24,8 @@ export type ProviderGuide = {
   docUrl: string;
   docLabel: string;
   steps: string[];
+  dnsUrl: string;
+  dnsSteps: string;
   /** Shown once. These APIs reject the password that opens the provider website. */
   passwordNote: string;
   schemes: CredentialScheme[];
@@ -39,6 +41,8 @@ export const providerGuides: Record<DnsProviderName, ProviderGuide> = {
     signInLabel: "Sign in at Name.com",
     docUrl: "https://docs.name.com/guides/getting-started",
     docLabel: "Name.com API token guide",
+    dnsUrl: "https://www.name.com/account/domain",
+    dnsSteps: "Open My Domains, select your domain, then open Manage DNS Records.",
     steps: [
       "Sign in at Name.com and open Account Settings, then Security, then API Tokens.",
       "Create a production token and copy the API username with it.",
@@ -63,6 +67,8 @@ export const providerGuides: Record<DnsProviderName, ProviderGuide> = {
     signInLabel: "Sign in at Hostinger",
     docUrl: "https://www.hostinger.com/support/10840865-what-is-hostinger-api/",
     docLabel: "How to create a Hostinger API token",
+    dnsUrl: "https://hpanel.hostinger.com/",
+    dnsSteps: "In hPanel, choose Domains, then DNS. Select your domain to open its DNS records.",
     steps: [
       "Sign in to the Hostinger dashboard.",
       "Open API under Dev tools, then API tokens, then New token.",
@@ -84,6 +90,8 @@ export const providerGuides: Record<DnsProviderName, ProviderGuide> = {
     signInLabel: "Sign in at GoDaddy",
     docUrl: "https://developer.godaddy.com/en/docs/api-users/auth/how-to",
     docLabel: "GoDaddy authentication guide",
+    dnsUrl: "https://dcc.godaddy.com/",
+    dnsSteps: "In Domain Portfolio, select your domain and open DNS.",
     steps: [
       "Sign in on the GoDaddy personal access token page and generate a token.",
       "Allow Domains read (domains.domain:read) and DNS update (domains.dns:update).",
@@ -97,7 +105,7 @@ export const providerGuides: Record<DnsProviderName, ProviderGuide> = {
         fields: [token("Personal access token")],
       },
       {
-        action: "dns-login",
+        action: "dns-api-classic",
         title: "Classic key and secret",
         fields: [
           { name: "username", label: "API key", secret: false },

@@ -26,13 +26,29 @@ CREATE TABLE IF NOT EXISTS domains (
 ALTER TABLE domains ADD COLUMN IF NOT EXISTS ownership_token text;
 ALTER TABLE domains ADD COLUMN IF NOT EXISTS ownership_verified_at timestamptz;
 UPDATE domains SET ownership_verified_at = created_at WHERE state = 'verified' AND ownership_verified_at IS NULL;
-UPDATE domains SET ownership_token = replace(gen_random_uuid()::text, '-', '')
-  WHERE state = 'verifying' AND ownership_verified_at IS NULL AND ownership_token IS NULL;
 DROP INDEX IF EXISTS domains_name_live;
 CREATE UNIQUE INDEX IF NOT EXISTS domains_name_owned ON domains (name)
   WHERE state <> 'removed' AND ownership_verified_at IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS domains_admin_name_pending ON domains (admin_id, name) WHERE state <> 'removed';
 CREATE INDEX IF NOT EXISTS domains_admin ON domains (admin_id);
+CREATE INDEX IF NOT EXISTS domains_live_by_name ON domains (name) WHERE state <> 'removed';
+
+CREATE TABLE IF NOT EXISTS brevo_domain_registrations (
+  name text PRIMARY KEY,
+  records jsonb NOT NULL,
+  managed boolean NOT NULL,
+  next_cleanup_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE brevo_domain_registrations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE brevo_domain_registrations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS mtnmail_brevo_registrations_scope ON brevo_domain_registrations;
+CREATE POLICY mtnmail_brevo_registrations_scope ON brevo_domain_registrations
+  USING (current_setting('mtnmail.system', true) = '1')
+  WITH CHECK (current_setting('mtnmail.system', true) = '1');
+INSERT INTO brevo_domain_registrations (name, records, managed)
+SELECT name, brevo_records, true FROM domains
+WHERE state <> 'removed' AND ownership_verified_at IS NOT NULL AND jsonb_array_length(brevo_records) > 0 AND NOT dev_dns_ok
+ON CONFLICT (name) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS mailboxes (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -51,6 +67,8 @@ CREATE TABLE IF NOT EXISTS mailboxes (
 ALTER TABLE domains ADD COLUMN IF NOT EXISTS stalwart_id text;
 ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS stalwart_id text;
 ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS native_disabled_at timestamptz;
+ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS sender_name text;
+ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS native_sender_name_synced boolean NOT NULL DEFAULT false;
 
 CREATE UNIQUE INDEX IF NOT EXISTS mailboxes_address_live ON mailboxes (address) WHERE status <> 'deleted';
 CREATE INDEX IF NOT EXISTS mailboxes_domain ON mailboxes (domain_id);
@@ -190,6 +208,8 @@ ALTER TABLE admins ADD COLUMN IF NOT EXISTS email_verified boolean NOT NULL DEFA
 CREATE UNIQUE INDEX IF NOT EXISTS admins_identity ON admins (identity_subject) WHERE identity_subject IS NOT NULL;
 
 ALTER TABLE domains ADD COLUMN IF NOT EXISTS checked_at timestamptz;
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS dns_verified boolean NOT NULL DEFAULT false;
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS dns_api_published_at timestamptz;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_customer_id text;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_subscription_id text;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_mode text NOT NULL DEFAULT 'test' CHECK (stripe_mode IN ('test', 'live'));

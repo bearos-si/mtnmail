@@ -1,13 +1,16 @@
 import { Resolver } from "node:dns/promises";
-import type { DnsRecord } from "./records.js";
+import { mergeSpf, type DnsRecord } from "./records.js";
 
 export type DnsProviderName = "namecom" | "hostinger" | "godaddy";
 
 export type DnsCredential =
   | { method: "api"; provider: "namecom"; username: string; token: string }
   | { method: "api"; provider: "hostinger" | "godaddy"; token: string }
-  | { method: "login"; provider: "namecom"; username: string; secret: string }
-  | { method: "login"; provider: "godaddy"; username: string; secret: string };
+  | { method: "classic"; provider: "godaddy"; username: string; secret: string };
+
+export type DnsUpdateProgress =
+  | { stage: "connecting" | "checking" | "verifying" }
+  | { stage: "publishing"; completed: number; total: number };
 
 export type DnsTransport = (input: {
   method: "GET" | "PUT" | "POST" | "DELETE";
@@ -77,6 +80,7 @@ export async function publishDnsRecords(input: {
   credential: DnsCredential;
   records: DnsRecord[];
   transport?: DnsTransport;
+  onProgress?: (completed: number, total: number) => void;
 }): Promise<{ written: number }> {
   const zone = input.zone.trim().toLowerCase().replace(/\.$/, "");
   const provider = input.credential.provider;
@@ -84,26 +88,28 @@ export async function publishDnsRecords(input: {
   const headers = providerHeaders(input.credential);
   const existing = await readZone(transport, provider, zone, headers);
   const desired = applyPlan(existing, input.records, zone);
-  const touched = changedGroups(existing, desired);
+  const touched = changedGroups(existing, desired).sort((a, b) => Number(a.startsWith("MX|")) - Number(b.startsWith("MX|")));
   if (!touched.length) return { written: 0 };
-  await writeGroups(transport, provider, zone, headers, existing, desired, touched);
+  input.onProgress?.(0, touched.length);
+  for (const [index, key] of touched.entries()) {
+    await writeGroup(transport, provider, zone, headers, existing, desired, key);
+    input.onProgress?.(index + 1, touched.length);
+  }
   return { written: touched.length };
 }
 
 function providerHeaders(credential: DnsCredential): Record<string, string> {
   const headers = { accept: "application/json", "content-type": "application/json" };
   if (credential.provider === "namecom") {
-    const secret = credential.method === "api" ? credential.token : credential.secret;
     rejectHeaderValue(credential.username);
-    rejectHeaderValue(secret);
-    return { ...headers, authorization: `Basic ${Buffer.from(`${credential.username}:${secret}`).toString("base64")}` };
+    rejectHeaderValue(credential.token);
+    return { ...headers, authorization: `Basic ${Buffer.from(`${credential.username}:${credential.token}`).toString("base64")}` };
   }
-  if (credential.method === "login" && credential.provider === "godaddy") {
+  if (credential.method === "classic") {
     rejectHeaderValue(credential.username);
     rejectHeaderValue(credential.secret);
     return { ...headers, authorization: `sso-key ${credential.username}:${credential.secret}` };
   }
-  if (credential.method !== "api") throw new Error("Hostinger accepts an API token, not a website password.");
   rejectHeaderValue(credential.token);
   return { ...headers, authorization: `Bearer ${credential.token}` };
 }
@@ -122,73 +128,71 @@ async function readZone(transport: DnsTransport, provider: DnsProviderName, zone
   return normalizeZone(response.body, zone);
 }
 
-async function writeGroups(
+async function writeGroup(
   transport: DnsTransport,
   provider: DnsProviderName,
   zone: string,
   headers: Record<string, string>,
   existing: ZoneRow[],
   desired: ZoneRow[],
-  touched: string[],
+  key: string,
 ): Promise<void> {
   const ttl = provider === "godaddy" ? 600 : 300;
-  for (const key of touched) {
-    const [type, host] = key.split("|") as [string, string];
-    const rows = desired.filter((record) => record.type === type && record.host === host);
-    if (provider === "namecom") {
-      const base = `https://api.name.com/v4/domains/${encodeURIComponent(zone)}/records`;
-      const stale = existing.filter((record) => record.type === type && record.host === host && record.id && !rows.some((row) => row.value === record.value));
-      for (const record of stale) {
-        await call(transport, { method: "DELETE", url: `${base}/${encodeURIComponent(record.id!)}`, headers });
-      }
-      for (const row of rows) {
-        if (existing.some((item) => item.type === row.type && item.host === row.host && item.value === row.value)) continue;
-        const priority = type === "MX" ? mxPriority(row.value) : undefined;
-        await call(transport, {
-          method: "POST",
-          url: base,
-          headers,
-          body: JSON.stringify({
-            host: host === "@" ? "" : host,
-            type,
-            answer: type === "MX" ? mxTarget(row.value) : row.value,
-            ttl,
-            ...(priority === undefined ? {} : { priority }),
-          }),
-        });
-      }
-      continue;
+  const [type, host] = key.split("|") as [string, string];
+  const rows = desired.filter((record) => record.type === type && record.host === host);
+  if (provider === "namecom") {
+    const base = `https://api.name.com/v4/domains/${encodeURIComponent(zone)}/records`;
+    const stale = existing.filter((record) => record.type === type && record.host === host && record.id && !rows.some((row) => row.value === record.value));
+    for (const record of stale) {
+      await call(transport, { method: "DELETE", url: `${base}/${encodeURIComponent(record.id!)}`, headers });
     }
-    if (provider === "hostinger") {
+    for (const row of rows) {
+      if (existing.some((item) => item.type === row.type && item.host === row.host && item.value === row.value)) continue;
+      const priority = type === "MX" ? mxPriority(row.value) : undefined;
       await call(transport, {
-        method: "PUT",
-        url: `https://developers.hostinger.com/api/dns/v1/zones/${encodeURIComponent(zone)}`,
+        method: "POST",
+        url: base,
         headers,
         body: JSON.stringify({
-          overwrite: true,
-          zone: [{
-            name: host,
-            type,
-            ttl,
-            records: rows.map((row) => (type === "MX"
-              ? { content: mxTarget(row.value), priority: mxPriority(row.value) }
-              : { content: row.value })),
-          }],
+          host: host === "@" ? "" : host,
+          type,
+          answer: type === "MX" ? mxTarget(row.value) : row.value,
+          ttl,
+          ...(priority === undefined ? {} : { priority }),
         }),
       });
-      continue;
     }
+    return;
+  }
+  if (provider === "hostinger") {
     await call(transport, {
       method: "PUT",
-      url: `https://api.godaddy.com/v1/domains/${encodeURIComponent(zone)}/records/${encodeURIComponent(type)}/${encodeURIComponent(host)}`,
+      url: `https://developers.hostinger.com/api/dns/v1/zones/${encodeURIComponent(zone)}`,
       headers,
-      body: JSON.stringify(rows.map((row) => ({
-        data: type === "MX" ? mxTarget(row.value) : row.value,
-        ttl,
-        ...(type === "MX" ? { priority: mxPriority(row.value) } : {}),
-      }))),
+      body: JSON.stringify({
+        overwrite: true,
+        zone: [{
+          name: host,
+          type,
+          ttl,
+          records: rows.map((row) => (type === "MX"
+            ? { content: mxTarget(row.value), priority: mxPriority(row.value) }
+            : { content: row.value })),
+        }],
+      }),
     });
+    return;
   }
+  await call(transport, {
+    method: "PUT",
+    url: `https://api.godaddy.com/v1/domains/${encodeURIComponent(zone)}/records/${encodeURIComponent(type)}/${encodeURIComponent(host)}`,
+    headers,
+    body: JSON.stringify(rows.map((row) => ({
+      data: type === "MX" ? mxTarget(row.value) : row.value,
+      ttl,
+      ...(type === "MX" ? { priority: mxPriority(row.value) } : {}),
+    }))),
+  });
 }
 
 function applyPlan(existing: ZoneRow[], incoming: DnsRecord[], zone: string): ZoneRow[] {
@@ -196,12 +200,17 @@ function applyPlan(existing: ZoneRow[], incoming: DnsRecord[], zone: string): Zo
   for (const record of incoming) {
     if (record.type !== "MX" && record.type !== "TXT" && record.type !== "CNAME") continue;
     const host = relativeHost(record.host, zone);
-    const value = cleanValue(record.type, record.value);
+    let value = cleanValue(record.type, record.value);
     if (!value) continue;
     if (record.type === "MX") {
       desired = desired.filter((item) => !(item.type === "MX" && item.host === host));
     } else if (record.type === "TXT" && isSpf(value)) {
+      const spf = desired.filter((item) => item.type === "TXT" && item.host === host && isSpf(item.value));
+      if (spf.length > 1) throw new Error("There is more than one SPF record. Combine them into one at your DNS provider and try again.");
+      if (spf[0]) value = spf[0].value.includes("include:spf.brevo.com") ? spf[0].value : mergeSpf(spf[0].value);
       desired = desired.filter((item) => !(item.type === "TXT" && item.host === host && isSpf(item.value)));
+    } else if (record.type === "TXT" && record.source === "mtnmail" && host === "mtnmail._domainkey") {
+      desired = desired.filter((item) => !(item.type === "TXT" && item.host === host && /^v=DKIM1\s*;/i.test(item.value)));
     } else if (record.type === "TXT" && isDmarc(value)) {
       desired = desired.filter((item) => !(item.type === "TXT" && item.host === host && isDmarc(item.value)));
     } else if (desired.some((item) => item.type === record.type && item.host === host && item.value === value)) {
@@ -239,7 +248,7 @@ function changedGroups(before: ZoneRow[], after: ZoneRow[]): string[] {
   });
 }
 
-function relativeHost(host: string, zone: string): string {
+export function relativeHost(host: string, zone: string): string {
   const name = host.trim().toLowerCase().replace(/\.$/, "");
   if (name === "" || name === "@" || name === zone) return "@";
   if (name.endsWith(`.${zone}`)) return name.slice(0, -(zone.length + 1));

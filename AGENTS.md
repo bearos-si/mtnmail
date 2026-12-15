@@ -15,7 +15,8 @@
 
 ## Product and security boundaries
 
-- Verify domain ownership with a unique TXT record before provisioning. Let admins create mailboxes before switching MX. Enable outbound mail after MX, SPF, and Brevo verification pass. Keep simulated DNS verification confined to fake Brevo development.
+- Prepare the Brevo records when an admin adds a domain and include MX in the same DNS checklist. Confirm the full checklist, including the unique MTNMail DKIM record, before verifying with Brevo. Require a verified domain before checkout and mailbox creation. Keep simulated DNS verification confined to fake Brevo development.
+- Share a pending Brevo registration by domain name. Clean up registrations created by MTNMail after the last setup is gone.
 - Keep domain-admin sessions separate from mailbox sessions. Preserve the tenant context in `src/db.ts` and the fail-closed PostgreSQL row policies. Use `asSystem` only for trusted operations with a clearly defined scope.
 - Keep the superadmin listener on localhost and quota operations off the public HTTP app. Caddy also blocks the quota paths. Stalwart submits external mail through the authenticated SMTP gate.
 - Preserve atomic quota reservations and provider event deduplication. Mark a delivery spent after Brevo accepts it. Keep ambiguous deliveries for operator review. Stripe events must preserve operator-imposed mailbox freezes.
@@ -24,4 +25,4 @@
 ## Production changes
 
 - Follow [deploy/launch.md](deploy/launch.md). The systemd app is `mtnmail.service`. The public app listens on `127.0.0.1:8091` behind Caddy and the superadmin dashboard listens on `127.0.0.1:9090`.
-- Keep signup paused during launch validation. Run `node --env-file=.env --import tsx scripts/check-launch.ts` for provider checks. Before opening signup, verify live Stripe pricing and webhooks, the authenticated relay, and end-to-end delivery with a domain and test inboxes you control.
+- Keep signup paused during launch validation. Run `node --env-file=.env --import tsx scripts/check-launch.ts` for provider checks. Before opening production signup, verify live Stripe pricing and webhooks, the authenticated relay, and end-to-end delivery with a domain and test inboxes you control. Test signup requires an explicit HTTPS test origin and matching Stripe test configuration.

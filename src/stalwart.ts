@@ -160,7 +160,7 @@ export async function destroyMailbox(config: StalwartConfig, address: string): P
   assertSet(result.d, "Mailbox");
 }
 
-export async function ensureMailbox(config: StalwartConfig, address: string, password: string, quotaBytes: number): Promise<string> {
+export async function ensureMailbox(config: StalwartConfig, address: string, password: string, quotaBytes: number, senderName: string): Promise<string> {
   const at = address.lastIndexOf("@");
   const local = address.slice(0, at);
   const domainName = address.slice(at + 1);
@@ -168,7 +168,15 @@ export async function ensureMailbox(config: StalwartConfig, address: string, pas
   if (!domain) throw new StalwartFailure(502, "That domain is not on the mail server yet.");
   const found = await jmap(config, [["x:Account/query", { filter: { name: local, domainId: domain } }, "q"]]);
   const ids = found.q?.ids;
-  if (Array.isArray(ids) && typeof ids[0] === "string") return ids[0];
+  if (Array.isArray(ids) && typeof ids[0] === "string") {
+    const id = ids[0];
+    const updated = await jmap(config, [["x:Account/set", { update: { [id]: {
+      description: senderName || address,
+      credentials: { "0": { "@type": "Password", secret: password } },
+    } } }, "u"]]);
+    assertSet(updated.u, "Mailbox");
+    return id;
+  }
   const created = await jmap(config, [[
     "x:Account/set",
     {
@@ -180,7 +188,7 @@ export async function ensureMailbox(config: StalwartConfig, address: string, pas
           roles: { "@type": "User" },
           quotas: { maxDiskQuota: quotaBytes },
           credentials: { "0": { "@type": "Password", secret: password } },
-          description: "Mtnmail mailbox",
+          description: senderName || address,
         },
       },
     },
@@ -188,6 +196,25 @@ export async function ensureMailbox(config: StalwartConfig, address: string, pas
   ]]);
   assertSet(created.c, "Mailbox");
   return createdId(created.c, "mailbox");
+}
+
+export async function replaceDefaultSenderName(config: StalwartConfig, accountId: string, address: string): Promise<void> {
+  const oldName = "Mtnmail mailbox";
+  const accounts = await jmap(config, [["x:Account/get", { ids: [accountId], properties: ["description"] }, "a"]]);
+  const account = lists<{ description?: string }>(accounts.a)[0];
+  if (!account) return;
+  const name = account.description === oldName ? address : account.description || address;
+  if (account.description === oldName) {
+    const updated = await jmap(config, [["x:Account/set", { update: { [accountId]: { description: name } } }, "a"]]);
+    assertSet(updated.a, "Mailbox");
+  }
+  const identities = await jmap(config, [["Identity/get", { accountId, properties: ["id", "email", "name"] }, "i"]], [SUBMISSION]);
+  const legacy = lists<{ id: string; name: string; email: string }>(identities.i)
+    .filter((identity) => identity.name === oldName && identity.email.toLowerCase() === address);
+  if (!legacy.length) return;
+  const update = Object.fromEntries(legacy.map(({ id }) => [id, { name }]));
+  const updated = await jmap(config, [["Identity/set", { accountId, update }, "i"]], [SUBMISSION]);
+  assertSet(updated.i, "Sender name");
 }
 
 export async function setMailboxSecret(config: StalwartConfig, address: string, password: string): Promise<void> {

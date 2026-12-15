@@ -1,4 +1,4 @@
-import { loadConfig } from "../src/config.js";
+import { loadConfig, signupStripeMode } from "../src/config.js";
 import { createPool } from "../src/db.js";
 import { launchProviders } from "../src/launch.js";
 
@@ -11,7 +11,7 @@ try {
   );
   const settings = rows[0];
   const checks = {
-    liveStripePriceAndWebhook: provider.stripe,
+    [signupStripeMode(config) === "live" ? "liveStripePriceAndWebhook" : "testStripePriceAndWebhook"]: provider.stripe,
     authenticatedStalwartRelay: provider.stalwart,
     liveBrevoRelay: config.brevoMode === "live" && provider.brevo,
     googleIdentityDeletionCredential: Boolean(config.identity?.serviceAccount),

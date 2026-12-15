@@ -14,11 +14,11 @@ function html(provider: "namecom" | "hostinger" | "godaddy" | null, nameservers:
     csrf: "csrf-token",
     name: "asdfs.site",
     state: "verifying",
-    ownershipVerified: true,
+    dnsVerified: false,
     observed: "",
     records,
     devTools: false,
-    mailboxes: [{ id: "mailbox", address: "hello@asdfs.site", api_access: "allowed", today: 0, week: 0 }],
+    mailboxes: [{ id: "mailbox", address: "hello@asdfs.site", sender_name: "Support", api_access: "allowed", today: 0, week: 0 }],
     revealedKey: null,
     error: "",
     billingReady: true,
@@ -26,12 +26,18 @@ function html(provider: "namecom" | "hostinger" | "godaddy" | null, nameservers:
   });
 }
 
-test("a Name.com domain offers manual publish, the API username and token, and a Name.com sign-in", () => {
+test("a Name.com domain offers manual setup and API credentials", () => {
   const page = html("namecom", ["ns1.name.com", "ns2.name.com"]);
-  assert.match(page, /Open the DNS settings in Name\.com/);
-  assert.match(page, /<h2>Connect mail delivery<\/h2>/);
-  assert.match(page, /<summary>Add records with a Name\.com API credential<\/summary>/);
-  assert.match(page, /Sign in at Name\.com to get a credential/);
+  assert.match(page, /Open My Domains, select your domain, then open Manage DNS Records/);
+  assert.match(page, /<h2>Set up DNS<\/h2>/);
+  assert.match(page, /<label for="dns-manual">Manual<\/label>/);
+  assert.match(page, /<label for="dns-api">API<\/label>/);
+  assert.match(page, /id="dns-manual" name="dns-method" aria-controls="dns-manual-panel" checked/);
+  assert.match(page, /<progress id="dns-activity-progress"/);
+  assert.doesNotMatch(page, /<summary>Provider login<\/summary>/);
+  assert.match(page, /We’ll check your DNS and verify your domain for email/);
+  assert.doesNotMatch(page, /\bBrevo\b/);
+  assert.match(page, /Get a Name\.com API credential/);
   assert.match(page, /https:\/\/docs\.name\.com\/guides\/getting-started/);
   assert.match(page, /https:\/\/www\.name\.com\/account\/settings\/api/);
   assert.match(page, /name="username"/);
@@ -42,10 +48,9 @@ test("a Name.com domain offers manual publish, the API username and token, and a
   assert.match(page, /Priority 10/);
   assert.match(page, /data-copy="dns-records-text"/);
   assert.match(page, /dns-records-text/);
-  assert.match(page, /location\.pathname \+ "\/status"/);
-  assert.doesNotMatch(page, /name="action" value="dns-login"/);
+  assert.match(page, /domainPath \+ "\/status"/);
   assert.match(page, /website password stays at Name\.com/);
-  assert.match(page, /Mailbox password/);
+  assert.doesNotMatch(page, /name="senderName"/);
 });
 
 test("Hostinger asks for a bearer token and links the dashboard token guide", () => {
@@ -56,7 +61,7 @@ test("Hostinger asks for a bearer token and links the dashboard token guide", ()
   assert.match(page, /Dev tools/);
   assert.match(page, /name="token"/);
   assert.doesNotMatch(page, /name="secret"/);
-  assert.doesNotMatch(page, /name="action" value="dns-login"/);
+  assert.match(page, /name="action" value="dns-api"/);
 });
 
 test("GoDaddy offers a personal access token and the classic key pair", () => {
@@ -67,16 +72,17 @@ test("GoDaddy offers a personal access token and the classic key pair", () => {
   assert.match(page, /https:\/\/developer\.godaddy\.com\/en\/docs\/api-users\/auth\/how-to/);
   assert.match(page, /https:\/\/developer\.godaddy\.com\/en\/personal-access-token/);
   assert.match(page, /Classic key and secret/);
-  assert.match(page, /name="action" value="dns-login"/);
+  assert.match(page, /name="action" value="dns-api-classic"/);
   assert.match(page, /name="secret"/);
-  assert.match(page, /Sign in at GoDaddy to get a credential/);
+  assert.match(page, /Get a GoDaddy API credential/);
 });
 
 test("an unknown DNS host keeps the manual check and hides API forms", () => {
   const page = html(null, ["ns1.cloudflare.com"]);
   assert.match(page, /Open your domain’s DNS settings/);
   assert.match(page, /ns1\.cloudflare\.com/);
-  assert.match(page, /Check DNS records/);
+  assert.match(page, /Verify DNS records/);
+  assert.doesNotMatch(page, /class="dns-segments"/);
   assert.doesNotMatch(page, /name="action" value="dns-api"/);
   assert.doesNotMatch(page, /Sign in at/);
 });

@@ -1,5 +1,5 @@
 import { verifyBrevoRelay } from "./brevo.js";
-import type { Config } from "./config.js";
+import { signupStripeMode, type Config } from "./config.js";
 import { jmap } from "./stalwart.js";
 
 const stripeEvents = [
@@ -9,7 +9,9 @@ const stripeEvents = [
 
 async function stripeReady(config: Config): Promise<boolean> {
   const stripe = config.stripe;
-  if (stripe?.mode !== "live") return false;
+  const mode = signupStripeMode(config);
+  if (stripe?.mode !== mode) return false;
+  const live = mode === "live";
   const request = async (path: string) => {
     const response = await fetch("https://api.stripe.com" + path, {
       headers: { authorization: "Bearer " + stripe.secretKey }, signal: AbortSignal.timeout(8000), redirect: "error",
@@ -21,9 +23,10 @@ async function stripeReady(config: Config): Promise<boolean> {
     request("/v1/webhook_endpoints?limit=100"),
   ]);
   const target = Array.isArray(hooks?.data)
-    ? hooks.data.find((item: { url: string; status: string }) => item.url === config.publicOrigin + "/webhooks/stripe" && item.status === "enabled")
+    ? hooks.data.find((item: { url: string; status: string; livemode: boolean }) =>
+      item.url === config.publicOrigin + "/webhooks/stripe" && item.status === "enabled" && item.livemode === live)
     : null;
-  return price?.livemode === true && price.active === true && price.currency === "usd" && price.unit_amount === 100
+  return price?.livemode === live && price.active === true && price.currency === "usd" && price.unit_amount === 100
     && price.recurring?.interval === "month" && price.recurring?.interval_count === 1
     && Array.isArray(target?.enabled_events)
     && (target.enabled_events.includes("*") || stripeEvents.every((event) => target.enabled_events.includes(event)));

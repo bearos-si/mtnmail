@@ -43,6 +43,7 @@ export type Config = {
   publicOrigin: string;
   devTools: boolean;
   publicSignup?: boolean;
+  testSignupOrigin?: string;
   brevoMode: "fake" | "live";
   brevo: BrevoConfig | null;
   port: number;
@@ -112,6 +113,7 @@ export function loadConfig(): Config {
     publicOrigin,
     devTools: process.env.MTNMAIL_DEV_TOOLS === "1",
     publicSignup: process.env.MTNMAIL_PUBLIC_SIGNUP === undefined ? undefined : process.env.MTNMAIL_PUBLIC_SIGNUP === "1",
+    testSignupOrigin: process.env.MTNMAIL_TEST_SIGNUP_ORIGIN,
     brevoMode,
     brevo,
     port: Number(process.env.MTNMAIL_PORT ?? 8091),
@@ -126,6 +128,12 @@ export function loadConfig(): Config {
     stripe: readStripe(),
     dataKey: readDataKey(),
   };
+}
+
+export function signupStripeMode(config: Config): "test" | "live" {
+  return config.publicOrigin.startsWith("https:") && config.testSignupOrigin === config.publicOrigin
+    ? "test"
+    : "live";
 }
 
 function readIdentity(): IdentityConfig | null {

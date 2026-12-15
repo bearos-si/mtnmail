@@ -10,7 +10,14 @@ export function envelopeAddress(value: string): string | null {
   return address;
 }
 
-export function composeMail(from: string, recipients: string[], subject: string, text: string, allowEmptyRecipients = false) {
+function encodeHeader(value: string): string {
+  return value.match(/.{1,10}/gu)?.map((part) => `=?UTF-8?B?${Buffer.from(part).toString("base64")}?=`).join("\r\n ") ?? "";
+}
+
+export function composeMail(
+  from: string, recipients: string[], subject: string, text: string,
+  { allowEmptyRecipients = false, senderName = "" }: { allowEmptyRecipients?: boolean; senderName?: string } = {},
+) {
   const sender = envelopeAddress(from);
   const normalized = recipients.map(envelopeAddress);
   if (!sender || normalized.some((address) => !address) || (!allowEmptyRecipients && !normalized.length)) {
@@ -20,14 +27,16 @@ export function composeMail(from: string, recipients: string[], subject: string,
   const to = [...new Set(normalized as string[])];
   const queueId = randomUUID();
   const messageId = `${queueId}@${sender.split("@")[1]}`;
-  const encodedSubject = subject.match(/.{1,10}/gu)?.map((part) => `=?UTF-8?B?${Buffer.from(part).toString("base64")}?=`).join("\r\n ") ?? "";
+  if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(senderName) || senderName.length > 100) throw new Error("Invalid sender name.");
+  const fromHeader = senderName ? `${encodeHeader(senderName)} <${sender}>` : sender;
+  const encodedSubject = encodeHeader(subject);
   const body = Buffer.from(text, "utf8").toString("base64").match(/.{1,76}/g)?.join("\r\n") ?? "";
   return {
     from: sender,
     recipients: to,
     queueId,
     raw: [
-      `From: ${sender}`, `To: ${to.join(",\r\n ")}`, `Subject: ${encodedSubject}`, `Message-ID: <${messageId}>`,
+      `From: ${fromHeader}`, `To: ${to.join(",\r\n ")}`, `Subject: ${encodedSubject}`, `Message-ID: <${messageId}>`,
       `Date: ${new Date().toUTCString()}`, "MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8",
       "Content-Transfer-Encoding: base64", "", body,
     ].join("\r\n"),

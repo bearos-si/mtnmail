@@ -3,7 +3,7 @@ import type pg from "pg";
 import type { Config } from "./config.js";
 import { asSystem } from "./db.js";
 import { purgeExpiredMail } from "./mailstore.js";
-import { noteGate, recheckDueDomains, reconcileStalwart, retryAccountDeletions, retryDomainRemovals, retryMailboxCleanup, retryMailboxFreeze } from "./service.js";
+import { cleanupBrevoRegistrations, noteGate, recheckDueDomains, reconcileStalwart, retryAccountDeletions, retryDomainRemovals, retryMailboxCleanup, retryMailboxFreeze } from "./service.js";
 
 function gateUp(port: number, host: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -43,6 +43,7 @@ export function startMaintenance(db: pg.Pool, config: Config): NodeJS.Timeout {
         await retryAccountDeletions(db, config);
         await retryMailboxCleanup(db, config);
         await retryDomainRemovals(db, config);
+        await cleanupBrevoRegistrations(db, config);
         await retryMailboxFreeze(db, config);
         await recheckDueDomains(db, config);
         await reconcileStalwart(db, config);

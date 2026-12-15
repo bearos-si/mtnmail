@@ -18,7 +18,7 @@ import { handleMcp } from "./mcp.js";
 import * as pages from "./pages.js";
 import { registerProduct } from "./product.js";
 import { landingPage } from "./site.js";
-import { detectDnsProvider, lookupNameservers, type DnsCredential, type DnsProviderName } from "./dns-provider.js";
+import { detectDnsProvider, lookupNameservers, type DnsCredential, type DnsProviderName, type DnsUpdateProgress } from "./dns-provider.js";
 
 type Form = Record<string, string | undefined>;
 
@@ -54,6 +54,7 @@ function sendError(reply: FastifyReply, error: unknown, json: boolean): FastifyR
 
 export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, trustProxy: ["127.0.0.1", "::1"] });
+  const dnsUpdates = new Map<string, DnsUpdateProgress>();
   app.addHook("onRequest", (_request, _reply, done) => scoped({}, done));
   app.addHook("onSend", async (request, reply, payload) => {
     if (request.cookies?.mtnmail_admin || request.cookies?.mtnmail_mail || request.headers.authorization || reply.hasHeader("set-cookie")) {
@@ -88,7 +89,11 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
 
   app.get("/", async (request, reply) => {
     const [signupOpen, session] = await Promise.all([svc.signupIsOpen(db, config), adminSession(db, request)]);
-    return reply.type("text/html").send(landingPage({ signupOpen, signedIn: Boolean(session), stripeEnabled: Boolean(config.stripe) }));
+    return reply.type("text/html").send(landingPage({
+      signupOpen,
+      signedIn: Boolean(session),
+      stripeMode: config.stripe ? config.stripe.mode ?? "test" : null,
+    }));
   });
   app.get("/mtnmail", async (_request, reply) => reply.redirect("/mail"));
   app.get("/mtnmail/", async (_request, reply) => reply.redirect("/mail"));
@@ -103,6 +108,7 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     }
     const body = form(request);
     try {
+      if (!wantsJson(request)) svc.requirePasswordConfirmation(body.password ?? "", body.passwordConfirmation);
       const admin = await svc.registerAdmin(db, body.email ?? "", body.password ?? "", config);
       const session = await openSession(db, "admin", { adminId: admin.id });
       reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
@@ -165,7 +171,7 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     else assertCsrf(session, request.headers["x-mtnmail-csrf"]);
     try {
       const domain = await svc.createDomain(db, session.adminId!, body.name ?? "", config);
-      if (wantsJson(request)) return { id: domain.id, name: domain.name, state: domain.state };
+      if (wantsJson(request)) return { id: domain.id, name: domain.name, state: domain.state, records: await svc.recordsFor(db, domain) };
       return reply.redirect(`/domains/${domain.id}`);
     } catch (error) {
       if (wantsJson(request)) return sendError(reply, error, true);
@@ -191,8 +197,20 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
   app.get("/domains/:id", async (request, reply) => {
     const session = await requireAdmin(db, request);
     const params = request.params as { id: string };
-    const query = request.query as { created?: string; billing?: string };
+    const query = request.query as { created?: string; billing?: string; dns?: string };
     return reply.type("text/html").send(await renderDomain(db, config, session, params.id, null, "", query));
+  });
+
+  app.get("/domains/:id/dns-setup", async (request, reply) => {
+    const session = await requireAdmin(db, request);
+    const { id } = request.params as { id: string };
+    const domain = await svc.getDomain(db, session.adminId!, id);
+    const [records, nameservers] = await Promise.all([svc.recordsFor(db, domain), lookupNameservers(domain.name)]);
+    return reply.type("text/html").send(pages.domainDnsSetup({
+      csrf: session.csrf, name: domain.name, records, nameservers,
+      provider: detectDnsProvider(nameservers), dnsVerified: domain.dns_verified, observed: svc.publicDnsObservation(domain.dns_observed),
+      apiSelected: Boolean(dnsUpdates.has(id) || domain.dns_api_published_at),
+    }));
   });
 
   app.get("/domains/:id/status", async (request, reply) => {
@@ -203,7 +221,11 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     if (query.billing === "1") {
       return { billingReady: !config.stripe || hasActiveSubscription(await readSubscription(db, session.adminId!), config.stripe?.mode) };
     }
-    return { state: domain.state, observed: domain.dns_observed, ownershipVerified: Boolean(domain.ownership_verified_at) };
+    return {
+      ...domainVerificationStatus(domain),
+      ownershipVerified: Boolean(domain.ownership_verified_at),
+      dnsUpdate: dnsUpdates.get(domain.id) ?? null,
+    };
   });
 
   app.post("/domains/:id", async (request, reply) => {
@@ -215,20 +237,33 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
       if (body.action === "dev-publish") await svc.markDevDns(db, session.adminId!, params.id, svc.canSimulateDns(config));
       if (body.action === "dev-publish" || body.action === "recheck") {
         const domain = await svc.recheckDomain(db, session.adminId!, params.id, config);
-        if (wantsJson(request)) return { state: domain.state };
+        if (wantsJson(request)) return domainVerificationStatus(domain);
+        if (domain.state !== "verified") return reply.redirect(`/domains/${params.id}?dns=1`);
       }
       if (body.action === "remove") {
         await svc.removeDomain(db, session.adminId!, params.id, config);
         if (wantsJson(request)) return { ok: true };
         return reply.redirect("/users");
       }
-      if (body.action === "dns-api" || body.action === "dns-login") {
-        await svc.connectDomainDns(db, session.adminId!, params.id, config, dnsCredential(body));
-        if (wantsJson(request)) return { ok: true };
+      if (body.action === "dns-api" || body.action === "dns-api-classic") {
+        const { id } = await svc.getDomain(db, session.adminId!, params.id);
+        if (dnsUpdates.has(id)) throw new AppError(409, "A DNS update is already in progress.");
+        const credential = dnsCredential(body);
+        dnsUpdates.set(id, { stage: "connecting" });
+        try {
+          const domain = await svc.connectDomainDns(db, session.adminId!, id, config, credential, (progress) => {
+            dnsUpdates.set(id, progress);
+          });
+          if (wantsJson(request)) return { ok: true, ...domainVerificationStatus(domain) };
+          if (domain.state !== "verified") return reply.redirect(`/domains/${id}?dns=1`);
+        } finally {
+          dnsUpdates.delete(id);
+        }
       }
       if (body.action === "mailbox") {
-        const mailbox = await svc.createMailbox(db, session.adminId!, params.id, body.local ?? "", body.password ?? "", config);
-        if (wantsJson(request)) return { id: mailbox.id, address: mailbox.address };
+        if (!wantsJson(request)) svc.requirePasswordConfirmation(body.password ?? "", body.passwordConfirmation);
+        const mailbox = await svc.createMailbox(db, session.adminId!, params.id, body.local ?? "", body.password ?? "", config, body.senderName);
+        if (wantsJson(request)) return { id: mailbox.id, address: mailbox.address, senderName: mailbox.sender_name };
         return reply.redirect(`/domains/${params.id}?created=${encodeURIComponent(mailbox.address)}`);
       }
       return reply.redirect(`/domains/${params.id}`);
@@ -237,7 +272,7 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
       const message = error instanceof AppError ? error.message : "That action failed.";
       if (body.next === "users") return reply.redirect(`/users?error=${encodeURIComponent(message)}`);
       return reply.code(error instanceof AppError ? error.status : 400).type("text/html").send(
-        await renderDomain(db, config, session, params.id, null, message, { local: body.local }),
+        await renderDomain(db, config, session, params.id, null, message, { local: body.local, senderName: body.senderName, dns: "1" }),
       );
     }
   });
@@ -446,14 +481,15 @@ async function mailboxAddress(db: pg.Pool, mailboxId: string): Promise<string> {
 
 async function renderDomain(
   db: pg.Pool, config: Config, session: Session, domainId: string, revealedKey: string | null, error: string,
-  options: { created?: string; billing?: string; local?: string } = {},
+  options: { created?: string; billing?: string; local?: string; senderName?: string; dns?: string } = {},
 ) {
   const domain = await svc.getDomain(db, session.adminId!, domainId);
+  const renderDns = options.dns === "1" && domain.state !== "verified";
   const [records, mailboxes, subscription, nameservers] = await Promise.all([
-    svc.recordsFor(db, domain),
+    renderDns || domain.state === "verified" ? svc.recordsFor(db, domain) : [],
     svc.listMailboxes(db, session.adminId!, domain.id),
-    config.stripe && domain.ownership_verified_at ? readSubscription(db, session.adminId!) : null,
-    domain.state === "verified" ? [] : lookupNameservers(domain.name),
+    config.stripe && domain.state === "verified" ? readSubscription(db, session.adminId!) : null,
+    renderDns ? lookupNameservers(domain.name) : [],
   ]);
   const withUsage = await Promise.all(mailboxes.map(async (mailbox) => ({ ...mailbox, ...await usageForMailbox(db, mailbox.id) })));
   const billingReady = !config.stripe || hasActiveSubscription(subscription, config.stripe?.mode);
@@ -462,9 +498,10 @@ async function renderDomain(
     csrf: session.csrf,
     name: domain.name,
     state: domain.state,
-    ownershipVerified: Boolean(domain.ownership_verified_at),
+    dnsVerified: domain.dns_verified,
+    apiSelected: Boolean(domain.dns_api_published_at),
     billingTestMode: config.stripe?.mode !== "live",
-    observed: domain.dns_observed,
+    observed: svc.publicDnsObservation(domain.dns_observed),
     records,
     devTools: svc.canSimulateDns(config),
     mailboxes: withUsage,
@@ -474,8 +511,19 @@ async function renderDomain(
     billingReady,
     billingReturn: options.billing,
     local: options.local,
-    dns: { provider: detectDnsProvider(nameservers), nameservers },
+    senderName: options.senderName,
+    dns: renderDns ? { provider: detectDnsProvider(nameservers), nameservers } : null,
   });
+}
+
+function domainVerificationStatus(domain: svc.DomainRow) {
+  return {
+    state: domain.state,
+    observed: svc.publicDnsObservation(domain.dns_observed),
+    dnsVerified: domain.dns_verified || domain.state === "verified",
+    dnsApiPublished: Boolean(domain.dns_api_published_at),
+    dnsRecordsReady: domain.brevo_records.length > 0,
+  };
 }
 
 function dnsCredential(body: Form): DnsCredential {
@@ -483,9 +531,9 @@ function dnsCredential(body: Form): DnsCredential {
   if (provider !== "namecom" && provider !== "hostinger" && provider !== "godaddy") {
     throw new AppError(400, "Choose Name.com, Hostinger, or GoDaddy.");
   }
-  if (body.action === "dns-login") {
-    if (provider === "hostinger") throw new AppError(400, "Hostinger accepts an API token, not a website password.");
-    return { method: "login", provider, username: body.username ?? "", secret: body.secret ?? "" };
+  if (body.action === "dns-api-classic") {
+    if (provider !== "godaddy") throw new AppError(400, "Classic API keys are available for GoDaddy.");
+    return { method: "classic", provider, username: body.username ?? "", secret: body.secret ?? "" };
   }
   if (provider === "namecom") return { method: "api", provider, username: body.username ?? "", token: body.token ?? "" };
   return { method: "api", provider: provider as Exclude<DnsProviderName, "namecom">, token: body.token ?? "" };

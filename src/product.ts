@@ -7,7 +7,7 @@ import { createIdentityClient, IdentityError } from "./identity.js";
 import { usageForMailbox } from "./quota.js";
 import { openSession, publicCookie, readSession } from "./sessions.js";
 import { usersPage, type AccountView } from "./site.js";
-import { AppError, authenticateAdmin, capacity, createApiKey, createDomain, createMailbox, deleteMailbox, getDomain, linkIdentityAdmin, listDomains, listMailboxes, recordsFor, registerAdmin, removeDomain, requireOpenSignup, revokeApiKey, setApiAccess, setMailboxPassword, signupIsOpen } from "./service.js";
+import { AppError, authenticateAdmin, capacity, createApiKey, createDomain, createMailbox, deleteMailbox, getDomain, linkIdentityAdmin, listDomains, listMailboxes, publicDnsObservation, recordsFor, registerAdmin, removeDomain, requireOpenSignup, requirePasswordConfirmation, revokeApiKey, setApiAccess, setMailboxPassword, signupIsOpen } from "./service.js";
 
 function asApp(error: unknown): never {
   if (error instanceof IdentityError || error instanceof BillingError) throw new AppError(error.status, error.message);
@@ -45,6 +45,7 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
       error,
       notice,
       signupOpen: await signupIsOpen(db, config),
+      stripeTestMode: config.stripe?.mode === "test",
       googleClientId: config.identity?.googleClientId ?? null,
       nonce,
     }));
@@ -81,7 +82,7 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
       : params.get("billing") === "canceled" ? "Checkout was canceled. You can restart it from your domain page."
         : params.get("billing") === "error" ? "Could not open Checkout. Try again from your domain page." : "";
     return reply.type("text/html").send(usersPage({
-      account: { email: account.email, csrf: session.csrf, domains: domains.map((domain) => ({ ...domain, ownershipVerified: Boolean(domain.ownership_verified_at) })), mailboxCount: mailboxes.rows[0]?.n ?? 0, subscription, needsEmailVerification },
+      account: { email: account.email, csrf: session.csrf, domains, mailboxCount: mailboxes.rows[0]?.n ?? 0, subscription, needsEmailVerification },
       view: "signin",
       email: "",
       stripeEnabled: Boolean(config.stripe),
@@ -101,6 +102,7 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
     const signup = field(request.body, "mode") === "signup";
     try {
       if (signup) {
+        requirePasswordConfirmation(password, field(request.body, "passwordConfirmation"));
         if (config.identity) {
           await requireOpenSignup(db, config);
           const identity = createIdentityClient(config.identity);
@@ -206,7 +208,10 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
     if (field(request.body, "csrf") !== session.csrf) throw new AppError(403, "The form expired. Reload the page.");
     const domainId = field(request.body, "domainId");
     const domain = domainId ? await getDomain(db, session.adminId, domainId) : null;
-    if (domain && !domain.ownership_verified_at) return reply.redirect(`/domains/${domain.id}`);
+    if (domain && domain.state !== "verified") return reply.redirect(`/domains/${domain.id}`);
+    if (!domain && !(await listDomains(db, session.adminId)).some((domain) => domain.state === "verified")) {
+      return reply.redirect("/users");
+    }
     const returnPath = domain ? `/domains/${domain.id}` : "/users";
     const row = await db.query<{ email: string }>("SELECT email FROM admins WHERE id = $1", [session.adminId]);
     try {
@@ -228,7 +233,13 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
     const session = await requireAdminSession(db, request);
     const domain = await getDomain(db, session.adminId!, (request.params as { id: string }).id);
     const role = await db.query("SELECT recipient, from_address, subject, created_at FROM service_messages WHERE domain_id = $1 ORDER BY created_at DESC LIMIT 20", [domain.id]);
-    return { ...domain, records: await recordsFor(db, domain), mailboxes: await listMailboxes(db, session.adminId!, domain.id), roleMail: role.rows };
+    return {
+      ...domain,
+      dns_observed: publicDnsObservation(domain.dns_observed),
+      records: await recordsFor(db, domain),
+      mailboxes: await listMailboxes(db, session.adminId!, domain.id),
+      roleMail: role.rows,
+    };
   });
 
   app.delete("/v1/domains/:id", async (request) => {
@@ -239,7 +250,7 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
 
   app.post("/v1/domains/:id/mailboxes", async (request) => {
     const session = await requireJsonAdmin(db, request);
-    const mailbox = await createMailbox(db, session.adminId!, (request.params as { id: string }).id, field(request.body, "local"), field(request.body, "password"), config);
+    const mailbox = await createMailbox(db, session.adminId!, (request.params as { id: string }).id, field(request.body, "local"), field(request.body, "password"), config, field(request.body, "senderName"));
     return mailbox;
   });
 

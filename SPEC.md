@@ -20,7 +20,7 @@ The public application is `https://mtnmail.microdetect.xyz`. Domain admins, mail
 
 Two kinds of person use the same site, plus a superadmin who does not.
 
-**Domain admin.** Creates an Mtnmail account with email and password, or with Google, in a new Google Identity Platform project. Signs in, adds up to 5 domains, and publishes the DNS records the site shows. The site stays on **Verifying for Mtnmail** until those records are in place and Brevo has accepted the domain. After that, this person is the admin of that domain. They create mailbox addresses and passwords. Each address is $1 USD per month after a 3-day trial. They can generate an API key so an AI agent can use that mailbox's mail and calendar.
+**Domain admin.** Creates an Mtnmail account with email and password, or with Google, in a new Google Identity Platform project. Signs in, adds up to 5 domains, and publishes the DNS records the site shows. After DNS and Brevo verification, the admin can create mailbox addresses with passwords and optional sender names. Each address is $1 USD per month after a 3-day trial. The admin can generate an API key so an AI agent can use that mailbox's mail and calendar.
 
 **Mailbox user.** Does not create an Mtnmail account. Someone who has the address `east@asdfs.site` and the password the admin set opens the public app, signs in with that address and password, and uses mail and calendar there. They can create an API key for themselves when the admin has not locked API access on that mailbox.
 
@@ -124,16 +124,13 @@ An admin account may verify up to 5 domains. Each domain has its own checklist a
 
 1. The admin enters a domain, for example `asdfs.site`.
 2. Mtnmail rejects a value that is not a registrable domain, rejects a sixth domain on the same admin, and rejects a domain already held by any account.
-3. Mtnmail creates the domain in Stalwart and in the shared Brevo account, generates this server's DKIM key, and stores the Brevo verification records the API returns.
+3. Mtnmail generates a DKIM key pair and prepares the Brevo sending records. The DNS page shows the complete checklist, including MX, once the records are available.
 4. Mtnmail looks up the domain's nameservers. When every nameserver belongs to Name.com, Hostinger, or GoDaddy, the page names that host. A mixed or unknown set stays on the manual path.
-5. The status line reads **Verifying for Mtnmail**. For a detected host the page offers three ways to publish the records:
-   - The admin copies the rows into the DNS host. **Check the records** reads public DNS.
-   - The admin pastes that host's API credential. The fields follow the host: Name.com is an API username and token (HTTP Basic), Hostinger is a bearer token, and GoDaddy is a personal access token (Bearer, scopes `domains.domain:read` and `domains.dns:update`) or the older key and secret (`sso-key`). Each option links to that host's page for creating the credential. Mtnmail writes the records and does not store the credential.
-   - The admin signs in at the host from the guide on the page and creates that same credential there. These three hosts do not accept the website password on the DNS API, so the sign-in is how the admin creates the credential. The form under the guide is the one-time write.
-6. A worker rechecks public DNS and calls Brevo authenticate plus GET once a minute. The open verification page reloads that status every 15 seconds until the domain is verified.
-7. When every required record matches and Brevo's GET reports `authenticated: true` and `verified: true`, the domain becomes **Verified**. The admin can create addresses on it.
-
-Until then, the mailbox form for that domain is unavailable. Verified means both receive and send are allowed to be configured. Outbound still passes the send limits in [§10](#10-send-limits).
+5. **Set up DNS** offers two ways to add the records.
+   - **Manual** shows the records and where to enter them. **Check DNS records** reads public DNS.
+   - **API credential** uses a Name.com production username and token, a Hostinger API token, or a GoDaddy personal access token or classic key pair. Mtnmail uses the credential for this request and discards it.
+6. Mtnmail checks the full DNS checklist, including the unique DKIM key that confirms control of the domain, then asks Brevo to verify. The page shows the result and the worker retries pending checks in the background.
+7. **Domain verified** appears when DNS passes and Brevo reports `authenticated: true` and `verified: true`. The admin can then start billing and create mailboxes. Stalwart gets the DKIM key when the domain is provisioned. Changing MX directs new mail to Mtnmail, and messages may bounce until the matching mailboxes exist. Outbound still passes the send limits in [§10](#10-send-limits).
 
 The admin can leave the page. Rechecks continue. A wrong record stays visible as expected value versus observed value. The admin can remove an unverified domain and start over. A verified domain's name is fixed.
 
@@ -445,10 +442,10 @@ Public admin session:
 
 | Method | Path | Effect |
 | --- | --- | --- |
-| `POST` | `/v1/domains` | Start verification and return the DNS table. |
+| `POST` | `/v1/domains` | Start DNS setup and return the sending records. |
 | `GET` | `/v1/domains/:id` | State, checklist, Brevo flags. |
 | `DELETE` | `/v1/domains/:id` | Start removal. |
-| `POST` | `/v1/domains/:id/mailboxes` | Start or update the Stripe seat, then create the mailbox. |
+| `POST` | `/v1/domains/:id/mailboxes` | Create a mailbox with an optional sender name and update the Stripe seat. |
 | `POST` | `/v1/mailboxes/:id/password` | Reset password and revoke sessions. |
 | `DELETE` | `/v1/mailboxes/:id` | Disable, lower quantity, schedule deletion after 14 days. |
 | `POST` | `/v1/mailboxes/:id/api-keys` | Admin creates a key. |
@@ -518,7 +515,7 @@ These are the answers from 2026-12-10 and the replies to the questions inside th
 ## 17. Build order
 
 1. **Host.** Community Stalwart on the 2 vCPU machine, Caddy, gate, two test domains, proof that remote mail cannot reach Brevo except through the gate, proof that one mailbox cannot list the other domain.
-2. **Admin account and verification.** New Identity Platform project, up to 5 domains, the DNS checklist, **Verifying for Mtnmail**, live Brevo domain registration.
+2. **Admin account and DNS setup.** New Identity Platform project, up to 5 domains, the DNS checklist, and live Brevo domain registration.
 3. **Seats.** 3-day trial, $1 quantity, mailbox create, mail and calendar on the public app.
 4. **Agents.** Admin and mailbox keys, lock, hosted MCP, same 5-per-day and 30-per-week ledger.
 5. **Superadmin and abuse.** Localhost dashboard and agent API, capacity banner, webhook endpoint, suspension, circuit breaker. Public signup is open because the Brevo account-wide cap is stored as 300.

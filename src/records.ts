@@ -9,6 +9,7 @@ export function fakeBrevoRecords(domain: string): DnsRecord[] {
   return [
     { type: "TXT", host: "@", value: `brevo-code:mtnmail-dev-${domain}`, source: "brevo" },
     { type: "CNAME", host: "brevo._domainkey", value: "b1.dkim.brevo.com", source: "brevo" },
+    { type: "TXT", host: "_dmarc", value: "v=DMARC1; p=none; rua=mailto:rua@dmarc.brevo.com", source: "brevo" },
   ];
 }
 
@@ -27,6 +28,10 @@ export function mergeSpf(existing: string): string {
   return `v=spf1 include:spf.brevo.com ${kept.join(" ")} -all`.replace(/\s+/g, " ").trim();
 }
 
+export function dkimRecord(domain: string, publicKey: string): DnsRecord {
+  return { type: "TXT", host: `mtnmail._domainkey.${domain}`, value: `v=DKIM1; k=rsa; p=${publicKey}`, source: "mtnmail" };
+}
+
 export function dnsPlan(input: {
   domain: string;
   platformDomain: string;
@@ -35,19 +40,14 @@ export function dnsPlan(input: {
 }): DnsRecord[] {
   const { domain, platformDomain, dkimPublic, brevoRecords } = input;
   return [
-    { type: "MX", host: domain, value: `10 mx.${platformDomain}`, source: "mtnmail" },
     { type: "TXT", host: domain, value: "v=spf1 include:spf.brevo.com -all", source: "mtnmail" },
-    {
-      type: "TXT",
-      host: `mtnmail._domainkey.${domain}`,
-      value: `v=DKIM1; k=rsa; p=${dkimPublic}`,
-      source: "mtnmail",
-    },
+    dkimRecord(domain, dkimPublic),
     ...brevoRecords.map((record) => ({
       ...record,
       host: qualify(record.host, domain),
       source: "brevo" as const,
     })),
+    { type: "MX", host: domain, value: `10 mx.${platformDomain}`, source: "mtnmail" },
   ];
 }
 

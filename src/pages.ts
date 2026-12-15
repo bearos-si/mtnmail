@@ -1,6 +1,6 @@
 import { EXTERNAL_PER_DAY, EXTERNAL_PER_WEEK, TRIAL_DAYS } from "./config.js";
 import { providerGuide, type CredentialScheme } from "./dns-guide.js";
-import type { DnsProviderName } from "./dns-provider.js";
+import { relativeHost, type DnsProviderName } from "./dns-provider.js";
 import type { DnsRecord } from "./records.js";
 
 export function escapeHtml(value: string): string {
@@ -155,6 +155,47 @@ const css = `
   .metric.bad strong { color: var(--red); }
   details { margin-top: 14px; }
   summary { cursor: pointer; font-weight: 600; }
+  .dns-methods { position: relative; margin-top: 20px; }
+  .dns-method-choice { position: absolute; width: 1px; height: 1px; padding: 0; opacity: 0; }
+  .dns-segments { display: flex; gap: 4px; padding: 4px; max-width: 320px; border-radius: 12px; background: var(--fill); }
+  .dns-segments label {
+    flex: 1; display: grid; place-items: center; margin: 0; min-height: 42px; border-radius: 8px;
+    font-size: 14px; font-weight: 600; cursor: pointer; transition: background-color .16s ease, color .16s ease;
+  }
+  #dns-manual:checked ~ .dns-segments label[for="dns-manual"],
+  #dns-api:checked ~ .dns-segments label[for="dns-api"] {
+    background: var(--card); color: var(--label); box-shadow: 0 1px 5px rgb(0 0 0 / 11%);
+  }
+  #dns-manual:focus-visible ~ .dns-segments label[for="dns-manual"],
+  #dns-api:focus-visible ~ .dns-segments label[for="dns-api"] { outline: 2px solid var(--blue); outline-offset: 1px; }
+  .dns-methods .dns-panel { display: none; margin-top: 18px; }
+  #dns-manual:checked ~ #dns-manual-panel, #dns-api:checked ~ #dns-api-panel { display: block; }
+  .dns-activity {
+    display: flex; align-items: flex-start; gap: 12px; padding: 14px; margin: 14px 0;
+    border-radius: 12px; background: #f0f6ff;
+  }
+  .dns-activity, #dns-error { scroll-margin-top: 68px; }
+  .dns-activity[hidden], .dns-activity progress[hidden] { display: none; }
+  .dns-activity strong { display: block; font-size: 15px; }
+  .dns-activity p { margin: 3px 0 0; }
+  .dns-activity progress {
+    appearance: none; display: block; width: min(100%, 250px); height: 6px; margin-top: 10px;
+    border: 0; border-radius: 999px; overflow: hidden; background: #dce8f8; accent-color: var(--blue);
+  }
+  .dns-activity progress::-webkit-progress-bar { background: #dce8f8; }
+  .dns-activity progress::-webkit-progress-value { background: var(--blue); transition: width .25s ease; }
+  .dns-activity progress::-moz-progress-bar { background: var(--blue); }
+  .dns-spinner {
+    flex: 0 0 auto; width: 18px; height: 18px; margin-top: 2px; box-sizing: border-box;
+    border: 2px solid #c1d8f6; border-top-color: var(--blue); border-radius: 50%; animation: dns-spin .75s linear infinite;
+  }
+  #dns-setup button:disabled { opacity: .65; cursor: wait; }
+  @keyframes dns-spin { to { transform: rotate(1turn); } }
+  @media (prefers-reduced-motion: reduce) {
+    .dns-spinner { animation: none; }
+    .dns-segments label { transition: none; }
+    .dns-activity progress::-webkit-progress-value { transition: none; }
+  }
   input.reason { width: 150px; height: 36px; margin-right: 8px; }
   @media (max-width: 640px) {
     main { width: min(100% - 28px, 760px); padding-top: 24px; }
@@ -186,6 +227,25 @@ function signOut(csrf: string, action = "/logout"): string {
   return `<form method="post" action="${action}"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><button class="quiet" type="submit">Sign out</button></form>`;
 }
 
+export const passwordConfirmationInput = `<label>Confirm password <input name="passwordConfirmation" type="password" autocomplete="new-password" required></label>`;
+
+export const passwordConfirmationScript = `<script>
+  {
+    const form = document.currentScript.closest("form");
+    const password = form.elements.namedItem("password");
+    const confirmation = form.elements.namedItem("passwordConfirmation");
+    const validate = () => {
+      confirmation.setCustomValidity(confirmation.value && confirmation.value !== password.value ? "Passwords must match." : "");
+    };
+    form.addEventListener("input", validate);
+    form.addEventListener("change", validate);
+    form.addEventListener("submit", (event) => {
+      validate();
+      if (!confirmation.reportValidity()) event.preventDefault();
+    });
+  }
+</script>`;
+
 export function guestPage(title: string, error: string, mode: "login" | "register"): string {
   const heading = mode === "login" ? "Admin sign in" : "Create an account";
   const other =
@@ -205,6 +265,7 @@ export function guestPage(title: string, error: string, mode: "login" | "registe
           <input name="email" type="email" autocomplete="username" required>
           <label>Password</label>
           <input name="password" type="password" autocomplete="${mode === "login" ? "current-password" : "new-password"}" required>
+          ${mode === "register" ? passwordConfirmationInput + passwordConfirmationScript : ""}
           <div class="actions"><button class="block" type="submit">${mode === "login" ? "Sign in" : "Create account"}</button></div>
         </form>
         <div class="links">${other}<a href="/mtnmail/">Open a mailbox</a></div>
@@ -255,40 +316,29 @@ export function domainPage(input: {
   csrf: string;
   name: string;
   state: string;
-  ownershipVerified: boolean;
+  dnsVerified: boolean;
   billingTestMode?: boolean;
   observed: string;
+  apiSelected?: boolean;
   records: DnsRecord[];
   devTools: boolean;
-  mailboxes: { id: string; address: string; api_access: string; today: number; week: number }[];
+  mailboxes: { id: string; address: string; sender_name: string | null; api_access: string; today: number; week: number }[];
   revealedKey: string | null;
   error: string;
   createdAddress?: string;
   billingReady: boolean;
   billingReturn?: string;
   local?: string;
-  dns: { provider: DnsProviderName | null; nameservers: string[] };
+  senderName?: string;
+  dns: { provider: DnsProviderName | null; nameservers: string[] } | null;
 }): string {
   const verifying = input.state !== "verified";
-  const needsProof = verifying && !input.ownershipVerified;
-  const cutover = verifying && input.ownershipVerified && input.mailboxes.length > 0;
-  const billingPending = !needsProof && !input.billingReady && input.billingReturn === "success";
-  const recordRows = input.records
-    .map((record) => {
-      const [priority, host] = record.value.split(" ", 2);
-      const mx = record.type === "MX" && priority && host;
-      return `<tr><td class="kind">${escapeHtml(record.type)}</td><td><code>${escapeHtml(record.host)}</code></td>
-        <td><code class="record">${escapeHtml(mx ? host : record.value)}</code>${mx ? `<span class="meta">Priority ${escapeHtml(priority)}</span>` : ""}</td></tr>`;
-    })
-    .join("");
-  const copyText = input.records.map((record) => `${record.type} ${record.host} ${record.value}`).join("\n");
-  const recordsTable = `<div class="group"><table class="records"><thead><tr><th scope="col">Type</th><th scope="col">Name</th><th scope="col">Value</th></tr></thead><tbody>${recordRows}</tbody></table></div>
-    <div class="records-actions"><button class="secondary" type="button" data-copy="dns-records-text">Copy records</button></div>
-    <pre id="dns-records-text" hidden>${escapeHtml(copyText)}</pre>`;
+  const billingPending = !verifying && !input.billingReady && input.billingReturn === "success";
   const boxes = input.mailboxes
     .map((box) => `<div class="row">
       <div class="stack">
         <strong class="domain-name">${escapeHtml(box.address)}</strong>
+        ${box.sender_name ? `<span class="meta">${escapeHtml(box.sender_name)}</span>` : ""}
         <span class="meta">External sends used today ${box.today}/${EXTERNAL_PER_DAY} · This week ${box.week}/${EXTERNAL_PER_WEEK} · API ${escapeHtml(box.api_access)}</span>
       </div>
       <details class="mailbox-settings">
@@ -315,54 +365,56 @@ export function domainPage(input: {
     <form method="post" action="">
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
       <input type="hidden" name="action" value="mailbox">
+      <label for="mailbox-name">Mailbox name</label>
+      <div class="address-input"><input id="mailbox-name" name="local" value="${escapeHtml(input.local?.slice(0, 64) ?? "")}" placeholder="hello" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="mailbox-domain" required><span id="mailbox-domain">@${escapeHtml(input.name)}</span></div>
       <div class="split">
-        <div><label for="mailbox-name">Mailbox name</label>
-          <div class="address-input"><input id="mailbox-name" name="local" value="${escapeHtml(input.local?.slice(0, 64) ?? "")}" placeholder="hello" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="mailbox-domain" required><span id="mailbox-domain">@${escapeHtml(input.name)}</span></div>
-        </div>
         <div><label for="mailbox-password">Mailbox password</label><input id="mailbox-password" name="password" type="password" autocomplete="new-password" minlength="8" aria-describedby="mailbox-hint" required><span id="mailbox-hint" class="meta">Use at least 8 characters.</span></div>
+        <div>${passwordConfirmationInput}</div>
       </div>
+      <label for="sender-name">Sender name <span class="meta">(optional)</span></label>
+      <input id="sender-name" name="senderName" value="${escapeHtml(input.senderName?.slice(0, 100) ?? "")}" placeholder="Alex Morgan or Support" maxlength="100" aria-describedby="sender-name-hint">
+      <p class="meta" id="sender-name-hint">Recipients see this name in their inbox. Leave it blank to use the email address.</p>
       <div class="actions"><button type="submit">Create mailbox</button></div>
+      ${passwordConfirmationScript}
     </form>
   </section>`;
   const billing = billingPending
     ? `<section class="card" role="status"><h2>Confirming billing setup</h2><p>You can create a mailbox once Stripe confirms your trial. This page checks automatically.</p><a href="?billing=success">Check again</a></section>`
-    : `<section class="card"><h2>Start your ${TRIAL_DAYS}-day trial</h2><p>Add a card in Checkout, then come back here to create your mailbox. After the trial, each mailbox costs $1 USD per month.</p>
-        ${input.billingTestMode ? '<p class="meta">Checkout is currently in test mode.</p>' : ""}
+    : `<section class="card"><h2>Start your ${TRIAL_DAYS}-day trial</h2>
+        <p>${input.billingTestMode
+          ? "Use a Stripe test card in Checkout, then come back here to create your mailbox. No charges apply."
+          : "Add a card in Checkout, then come back here to create your mailbox. After the trial, each mailbox costs $1 USD per month."}</p>
         <form method="post" action="/admin/checkout"><input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}"><input type="hidden" name="domainId" value="${escapeHtml(input.id)}"><button type="submit">Continue to Checkout</button></form></section>`;
-  const statusScript = verifying || billingPending
+  const statusScript = billingPending
     ? `<script>
-      const billingPending = ${billingPending};
-      const statusUrl = location.pathname + "/status" + (billingPending ? "?billing=1" : "");
-      const interval = billingPending ? 5000 : 15000;
-      async function refreshStatus() {
+      async function checkBilling() {
         try {
-          const response = await fetch(statusUrl, {headers:{accept:"application/json"},cache:"no-store"});
-          if (response.ok) {
-            const status = await response.json();
-            if (status.billingReady || status.state === "verified" || (${needsProof} && status.ownershipVerified)) { location.reload(); return; }
-            const observed = document.getElementById("domain-observed");
-            if (observed && typeof status.observed === "string") observed.textContent = status.observed;
-          }
+          const response = await fetch(location.pathname + "/status?billing=1", {cache:"no-store"});
+          if (response.ok && (await response.json()).billingReady) { location.reload(); return; }
         } catch {}
-        setTimeout(refreshStatus, interval);
+        setTimeout(checkBilling, 5000);
       }
-      setTimeout(refreshStatus, interval);
+      setTimeout(checkBilling, 5000);
       </script>`
     : "";
+  const dnsSetup = input.dns ? domainDnsSetup({ ...input, ...input.dns })
+    : `<section class="card"><h2>Set up DNS</h2>
+        <p role="status" id="dns-detection">Detecting your DNS provider…</p>
+        <noscript><a href="?dns=1">Find my DNS setup options</a></noscript></section>`;
   return page(input.name, `
     <p class="domain-links"><a href="/users">Manage domains</a></p>
     <h1 class="domain-name">${escapeHtml(input.name)}</h1>
-    <p><span class="pill ${verifying ? "" : "ready"}">${needsProof ? "Waiting for ownership verification" : verifying ? "Ownership verified" : "Mail connected"}</span></p>
+    <p><span class="pill ${verifying ? "" : "ready"}">${verifying ? "Verification in progress" : "Domain verified"}</span></p>
     ${input.error ? `<p class="error" role="alert">${escapeHtml(input.error)}</p>` : ""}
     ${billingNotice ? `<p class="banner" role="status">${billingNotice}</p>` : ""}
     ${input.revealedKey ? `<p class="banner">Copy this API key now. You’ll only see it once.<br><span class="mono">${escapeHtml(input.revealedKey)}</span></p>` : ""}
-    ${needsProof ? dnsChoices(input.csrf, input.dns, recordsTable, input.observed, true) : `
+    ${verifying ? `<div id="dns-setup">${dnsSetup}</div>` : `
+      <p class="meta">Your DNS records and email setup passed verification.</p>
       ${created}
-      ${cutover ? dnsChoices(input.csrf, input.dns, recordsTable, input.observed, false) : ""}
       ${input.billingReady ? mailboxForm : billing}
-      ${boxes ? `<h2>Mailboxes</h2><div class="group">${boxes}</div>` : ""}
-      ${!verifying ? '<details class="card"><summary>View DNS records</summary>' + recordsTable + "</details>" : ""}`
+      <details class="card"><summary>View DNS records</summary>${dnsRecordsTable(input.records, input.name)}</details>`
     }
+    ${boxes ? `<h2>Mailboxes</h2><div class="group">${boxes}</div>` : ""}
     <details class="domain-actions">
       <summary>Domain settings</summary>
       <div class="toolbar actions">
@@ -372,55 +424,251 @@ export function domainPage(input: {
     </details>
     ${input.devTools && verifying ? `<form class="actions" method="post" action=""><input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}"><input type="hidden" name="action" value="dev-publish"><button class="secondary" type="submit">Mark records published (dev)</button></form>` : ""}
     <script>
-      document.querySelectorAll("[data-copy]").forEach((button) => {
+      document.addEventListener("click", async (event) => {
+        const button = event.target.closest("[data-copy]");
+        if (!button || button.dataset.copying === "true") return;
+        button.dataset.copying = "true";
         const label = button.textContent;
-        let reset;
-        button.addEventListener("click", async () => {
-          clearTimeout(reset);
-          try {
-            await navigator.clipboard.writeText(document.getElementById(button.dataset.copy).textContent);
-            button.textContent = "Copied";
-          } catch {
-            button.textContent = "Select the text to copy it";
-          }
-          reset = setTimeout(() => { button.textContent = label; }, 2200);
-        });
+        try {
+          await navigator.clipboard.writeText(document.getElementById(button.dataset.copy).textContent);
+          button.textContent = "Copied";
+        } catch {
+          button.textContent = "Could not copy";
+        }
+        setTimeout(() => { button.textContent = label; delete button.dataset.copying; }, 2200);
       });
     </script>
+    ${verifying ? dnsSetupScript : ""}
     ${statusScript}`,
   );
 }
 
-function dnsChoices(
-  csrf: string, dns: { provider: DnsProviderName | null; nameservers: string[] }, recordsTable: string, observed: string, ownership: boolean,
-): string {
-  const guide = dns.provider ? providerGuide(dns.provider) : null;
-  const nameservers = dns.nameservers.join(", ");
-  const automatic = guide && dns.provider
-    ? `<details class="card"><summary>Add records with a ${escapeHtml(guide.label)} API credential</summary>
-        <p>Use an API credential to let Mtnmail add the records for you. We discard the credential after use.</p>
-        ${guide.schemes.map((scheme) => credentialForm(csrf, dns.provider!, scheme)).join("")}
-        <details><summary>Sign in at ${escapeHtml(guide.label)} to get a credential</summary>
+function dnsRecordsTable(records: DnsRecord[], name: string): string {
+  const rows = records.map((record) => {
+    const [priority, host] = record.value.split(" ", 2);
+    const mx = record.type === "MX" && priority && host;
+    return `<tr><td class="kind">${escapeHtml(record.type)}</td><td><code>${escapeHtml(relativeHost(record.host, name))}</code></td>
+      <td><code class="record">${escapeHtml(mx ? host : record.value)}</code>${mx ? `<span class="meta">Priority ${escapeHtml(priority)}</span>` : ""}</td></tr>`;
+  }).join("");
+  const copyText = records.map((record) => `${record.type} ${record.host} ${record.value}`).join("\n");
+  return `<div class="group"><table class="records"><thead><tr><th scope="col">Type</th><th scope="col">Name</th><th scope="col">Value</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="records-actions"><button class="secondary" type="button" data-copy="dns-records-text">Copy records</button></div>
+    <pre id="dns-records-text" hidden>${escapeHtml(copyText)}</pre>`;
+}
+
+export function domainDnsSetup(input: {
+  csrf: string; name: string; records: DnsRecord[]; provider: DnsProviderName | null;
+  nameservers: string[]; observed: string; dnsVerified: boolean; apiSelected?: boolean;
+}): string {
+  const { csrf, provider, records, observed } = input;
+  const guide = provider ? providerGuide(provider) : null;
+  const nameservers = input.nameservers.join(", ");
+  const manual = `<section id="dns-manual-panel" class="dns-panel" aria-label="Manual DNS setup">
+    <p>${guide ? escapeHtml(guide.dnsSteps) : "Open your domain’s DNS settings."} Add these records, then select Verify DNS records. <code>@</code> means the domain itself.</p>
+    <p class="meta">Edit any existing SPF or DMARC record. Replace your old MX records with the MX shown below.</p>
+    ${guide ? `<p><a href="${guide.dnsUrl}" target="_blank" rel="noopener noreferrer">Open ${escapeHtml(guide.label)} DNS</a></p>` : ""}
+    ${dnsRecordsTable(records, input.name)}
+    ${checkForm(csrf, "Verify DNS records")}
+  </section>`;
+  const api = guide
+    ? `<section id="dns-api-panel" class="dns-panel" aria-label="DNS setup with an API credential">
+        <p>Mtnmail uses your API credential to publish the records at ${escapeHtml(guide.label)} and check them for you. We discard the credential after use.</p>
+        ${guide.schemes.map((scheme) => credentialForm(csrf, guide.provider, scheme)).join("")}
+        <details><summary>Get a ${escapeHtml(guide.label)} API credential</summary>
           <p>${escapeHtml(guide.passwordNote)}</p>
           <ol class="steps">${guide.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ol>
           <p><a href="${guide.signInUrl}" target="_blank" rel="noopener noreferrer">${escapeHtml(guide.signInLabel)}</a> · <a href="${guide.docUrl}" target="_blank" rel="noopener noreferrer">${escapeHtml(guide.docLabel)}</a></p>
         </details>
-      </details>`
+      </section>`
     : "";
-  return `<section class="card" id="dns-records">
-    <h2>${ownership ? "Verify domain ownership" : "Connect mail delivery"}</h2>
-    <p>${guide ? `Open the DNS settings in ${escapeHtml(guide.label)}` : "Open your domain’s DNS settings"} and enter ${ownership ? "the TXT record" : "the records"} below. If your provider adds your domain name for you, use <code>@</code> for the domain itself and enter only the part before your domain for other names.</p>
-    ${ownership ? '<p class="meta">This TXT record proves you own the domain. It leaves your current mail delivery in place.</p>' : '<p class="meta">Changing your MX record moves incoming mail to Mtnmail. Create any other addresses you need before replacing your old MX records.</p>'}
-    ${recordsTable}
-    ${checkForm(csrf, "Check DNS records")}
-    <p class="meta">DNS changes can take time. We check automatically, so you can leave this page and come back later.</p>
-    <details><summary>DNS check details</summary>
-      ${nameservers ? `<p class="meta">Nameservers ${escapeHtml(nameservers)}</p>` : ""}
-      <p class="meta" id="domain-observed">${escapeHtml(observed || "No check results yet.")}</p>
-    </details>
-  </section>
-  ${automatic}`;
+  const methods = guide ? `<div class="dns-methods" role="group" aria-label="DNS setup method">
+    <input class="dns-method-choice" type="radio" id="dns-manual" name="dns-method" aria-controls="dns-manual-panel"${input.apiSelected ? "" : " checked"}>
+    <input class="dns-method-choice" type="radio" id="dns-api" name="dns-method" aria-controls="dns-api-panel"${input.apiSelected ? " checked" : ""}>
+    <div class="dns-segments"><label for="dns-manual">Manual</label><label for="dns-api">API</label></div>
+    ${manual}
+    ${api}
+  </div>` : manual;
+  return `<section class="card" id="dns-records" data-dns-ready="${Boolean(records.length)}">
+    <h2>Set up DNS</h2>
+    <p>${guide ? `DNS provider detected. You manage DNS at <strong>${escapeHtml(guide.label)}</strong>.`
+      : "We couldn’t identify a supported DNS provider. You can add the records manually."}</p>
+    ${nameservers ? `<p class="meta">Nameservers ${escapeHtml(nameservers)}</p>` : ""}
+    <p id="domain-observed" role="status">${escapeHtml(observed || (input.dnsVerified ? "DNS records verified. Finishing domain verification…"
+      : records.length ? "Choose how to add your records. We’ll check your DNS and verify your domain for email."
+      : "Preparing your DNS records…"))}</p>
+    <p id="dns-error" class="error" role="alert" hidden></p>
+    <div id="dns-activity" class="dns-activity" role="status" hidden>
+      <span class="dns-spinner" aria-hidden="true"></span>
+      <div>
+        <strong id="dns-activity-title"></strong>
+        <p class="meta" id="dns-activity-detail"></p>
+        <progress id="dns-activity-progress" aria-label="DNS publishing progress" hidden></progress>
+      </div>
+    </div>
+    ${records.length ? `
+      <p class="meta"><strong>Moving email from another provider?</strong> Changing MX directs new mail to Mtnmail. Messages can bounce until the matching mailboxes exist. Make the change when you can finish setup right away.</p>
+      ${methods}
+      ${guide ? "" : '<p class="meta">API setup is available for Name.com, Hostinger, and GoDaddy.</p>'}
+      <p class="meta">DNS changes can take time. We retry verification automatically.</p>
+    ` : checkForm(csrf, "Check again")}
+  </section>`;
 }
+
+const dnsSetupScript = `<script>
+  const setup = document.getElementById("dns-setup");
+  const domainPath = location.pathname;
+  let submitting = false;
+  let loading = false;
+  let pollTimer;
+  let pollVersion = 0;
+
+  function showActivity(title, detail, progress) {
+    const activity = document.getElementById("dns-activity");
+    if (!activity) return;
+    const titleLine = document.getElementById("dns-activity-title");
+    const detailLine = document.getElementById("dns-activity-detail");
+    const bar = document.getElementById("dns-activity-progress");
+    if (titleLine.textContent !== title) titleLine.textContent = title;
+    if (detailLine.textContent !== detail) detailLine.textContent = detail;
+    bar.hidden = !progress;
+    if (progress) {
+      bar.max = progress.total;
+      bar.value = progress.completed;
+    }
+    activity.hidden = false;
+  }
+
+  function showUpdateStage(progress) {
+    switch (progress.stage) {
+      case "publishing":
+        showActivity("Publishing DNS records", progress.completed + " of " + progress.total + " DNS updates applied.", progress);
+        break;
+      case "checking":
+        showActivity("Checking DNS records", "We’re looking for the updated records in public DNS.");
+        break;
+      case "verifying":
+        showActivity("Verifying your domain", "Your DNS records match. We’re finishing your email setup.");
+        break;
+      default:
+        showActivity("Connecting to your DNS provider", "We’re checking your credential and reading the existing records.");
+    }
+  }
+
+  function lockDnsActions(locked) {
+    setup.querySelectorAll('form button[type="submit"]').forEach((button) => { button.disabled = locked; });
+  }
+
+  async function loadDnsSetup() {
+    if (loading) return;
+    loading = true;
+    try {
+      const response = await fetch(domainPath + "/dns-setup", { cache: "no-store" });
+      if (!response.ok || response.redirected) throw new Error();
+      setup.innerHTML = await response.text();
+    } catch {
+      const status = document.getElementById("dns-detection");
+      if (status) {
+        status.textContent = "Couldn’t load the DNS setup options. ";
+        const retry = document.createElement("a");
+        retry.href = "?dns=1";
+        retry.textContent = "Try again";
+        status.append(retry);
+      }
+    } finally {
+      loading = false;
+    }
+  }
+
+  function showDnsStatus(status) {
+    if (status.state === "verified") {
+      location.reload();
+      return;
+    }
+    if (status.dnsRecordsReady && setup.querySelector('[data-dns-ready="false"]')) {
+      void loadDnsSetup();
+      return;
+    }
+    const statusLine = document.getElementById("domain-observed");
+    const errorLine = document.getElementById("dns-error");
+    if (!statusLine) return;
+    lockDnsActions(submitting || Boolean(status.dnsUpdate));
+    if (status.dnsUpdate) {
+      showUpdateStage(status.dnsUpdate);
+      return;
+    }
+    if (submitting || !errorLine.hidden) return;
+    if (status.dnsVerified) {
+      showActivity("Finishing domain verification", "You can leave this page. We’ll keep checking in the background.");
+    } else if (status.dnsApiPublished) {
+      showActivity("Waiting for DNS changes", "Your provider accepted the updates. We’ll keep checking in the background.");
+    } else {
+      document.getElementById("dns-activity").hidden = true;
+    }
+    if (status.observed && statusLine.textContent !== status.observed) statusLine.textContent = status.observed;
+  }
+
+  setup.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (submitting) return;
+    submitting = true;
+    const form = event.target;
+    const data = new FormData(form);
+    const byApi = data.get("action") !== "recheck";
+    const statusLine = document.getElementById("domain-observed");
+    const errorLine = document.getElementById("dns-error");
+    errorLine.hidden = true;
+    lockDnsActions(true);
+    form.setAttribute("aria-busy", "true");
+    showUpdateStage({ stage: byApi ? "connecting" : "checking" });
+    document.getElementById("dns-activity").scrollIntoView({ block: "center" });
+    pollVersion++;
+    scheduleStatus(300);
+    try {
+      const response = await fetch(domainPath, {
+        method: "POST", headers: { accept: "application/json" }, body: new URLSearchParams(data),
+      });
+      const status = await response.json();
+      if (!response.ok) throw new Error(status.error || "DNS verification could not finish.");
+      submitting = false;
+      showDnsStatus(status);
+    } catch (error) {
+      document.getElementById("dns-activity").hidden = true;
+      statusLine.textContent = byApi ? "DNS setup needs your attention." : "DNS verification couldn’t finish.";
+      errorLine.textContent = error.message || "Try again in a moment.";
+      errorLine.hidden = false;
+      errorLine.scrollIntoView({ block: "center" });
+    } finally {
+      form.querySelectorAll('input[type="password"]').forEach((field) => { field.value = ""; });
+      form.removeAttribute("aria-busy");
+      submitting = false;
+      lockDnsActions(false);
+      pollVersion++;
+      scheduleStatus(1000);
+    }
+  });
+
+  function scheduleStatus(delay) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(refreshDnsStatus, delay);
+  }
+
+  async function refreshDnsStatus() {
+    const version = ++pollVersion;
+    let active = submitting;
+    try {
+      const response = await fetch(domainPath + "/status", { cache: "no-store" });
+      if (response.ok) {
+        const status = await response.json();
+        if (version !== pollVersion) return;
+        active = active || Boolean(status.dnsUpdate);
+        showDnsStatus(status);
+      }
+    } catch {}
+    if (version === pollVersion) scheduleStatus(active ? 900 : 5000);
+  }
+  if (document.getElementById("dns-detection")) void loadDnsSetup().then(() => scheduleStatus(0));
+  else scheduleStatus(0);
+</script>`;
 
 function checkForm(csrf: string, label: string): string {
   return `<form method="post" action=""><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="action" value="recheck"><button ${label === "Recheck DNS" ? 'class="secondary"' : ""} type="submit">${label}</button></form>`;
@@ -430,7 +678,7 @@ function credentialForm(csrf: string, provider: DnsProviderName, scheme: Credent
   const fields = scheme.fields
     .map((field) => `<label>${escapeHtml(field.label)}<input name="${field.name}" type="${field.secret ? "password" : "text"}" autocomplete="off" required></label>`)
     .join("");
-  return `<form method="post" action=""><h3>${escapeHtml(scheme.title)}</h3><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="action" value="${scheme.action}"><input type="hidden" name="provider" value="${provider}">${fields}<div class="actions"><button type="submit">Add records with this credential</button></div></form>`;
+  return `<form method="post" action=""><h3>${escapeHtml(scheme.title)}</h3><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="action" value="${scheme.action}"><input type="hidden" name="provider" value="${provider}">${fields}<div class="actions"><button type="submit">Update DNS and verify</button></div></form>`;
 }
 
 export function mailLoginPage(error: string, address = ""): string {

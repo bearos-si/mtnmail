@@ -3,6 +3,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { openSecret, sealSecret, stripeSignatureMatches } from "../src/crypto.js";
 import { mergeSpf } from "../src/records.js";
+import { composeMail } from "../src/message.js";
 import { brevoEventName } from "../src/service.js";
 
 test("DKIM private keys seal and open with AES-256-GCM", () => {
@@ -23,6 +24,19 @@ test("Brevo event names map onto the suspension rules", () => {
   assert.equal(brevoEventName("hardBounce"), "hard_bounce");
   assert.equal(brevoEventName("invalid"), "invalid_email");
   assert.equal(brevoEventName("spam"), "spam");
+});
+
+test("the sender name is encoded in From and leaves the SMTP sender address intact", () => {
+  const sender = "hello@example.com";
+  const recipients = ["team@example.net"];
+  const name = "José, Support";
+  const named = composeMail(sender, recipients, "Hello", "Hello", { senderName: name });
+  assert.equal(named.from, sender);
+  const header = named.raw.split("\r\nTo:")[0]!.replace(/\r\n /g, " ");
+  const decoded = header.replace(/\?= =\?UTF-8/g, "?==?UTF-8")
+    .replace(/=\?UTF-8\?B\?([^?]+)\?=/g, (_, value) => Buffer.from(value, "base64").toString());
+  assert.equal(decoded, `From: ${name} <${sender}>`);
+  assert.match(composeMail(sender, recipients, "Hello", "Hello").raw, /^From: hello@example\.com\r\n/);
 });
 
 test("Stripe signatures accept the current test header and reject a stale one", () => {

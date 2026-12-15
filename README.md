@@ -21,9 +21,11 @@ Local development uses fake Brevo and PostgreSQL-backed mail. In production, Sta
 
 ## Domain setup
 
-1. Add the ownership TXT record in your DNS provider.
-2. After ownership is verified, start billing and create your mailboxes.
-3. When the mailboxes are ready, publish the mail records and switch MX.
+1. Add your domain. MTNMail identifies your DNS provider and prepares the full checklist, including MX.
+2. Choose **Manual** to copy the records and verify them, or **API credential** to publish and verify in one action. API setup supports Name.com, Hostinger, and GoDaddy.
+3. Once the DNS records match and Brevo confirms the domain, start billing and create your mailboxes. Add a sender name for each mailbox if you want recipients to see a name.
 4. Open webmail with the full mailbox address and password.
+
+Changing MX redirects incoming mail to MTNMail. If you are moving an active domain, make the change when you can finish mailbox setup right away.
 
 Hosted mail can arrive after MX points to Mtnmail. Outbound mail stays paused for a domain until MX, SPF, and Brevo verification pass.

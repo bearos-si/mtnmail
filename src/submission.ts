@@ -2,7 +2,7 @@ import type pg from "pg";
 import type { Config } from "./config.js";
 import { asSystem } from "./db.js";
 import { acceptMail, externalRecipients } from "./gate.js";
-import { mailboxServer } from "./mailstore.js";
+import { mailboxSenderName, mailboxServer } from "./mailstore.js";
 import { composeMail } from "./message.js";
 import { commitReservation, dryRun, Refusal, reserve } from "./quota.js";
 import { submitJmapMail } from "./stalwart.js";
@@ -10,9 +10,10 @@ import { submitJmapMail } from "./stalwart.js";
 export async function submitMailboxMessage(
   db: pg.Pool, config: Config, mailbox: { id: string; address: string }, to: string[], subject: string, text: string,
 ): Promise<{ smtp: number; message: string }> {
+  const senderName = await mailboxSenderName(db, mailbox.id);
   let message: ReturnType<typeof composeMail>;
   try {
-    message = composeMail(mailbox.address, to, subject, text);
+    message = composeMail(mailbox.address, to, subject, text, { senderName });
   } catch (error) {
     return { smtp: 550, message: error instanceof Error ? error.message : "Invalid email." };
   }

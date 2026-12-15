@@ -17,11 +17,17 @@ The SMTP gate accepts authenticated traffic from the same host. Stalwart handles
 
 The localhost superadmin agent exposes uncertain deliveries through `get_queue`. After checking the provider’s delivery record, use `resolve_delivery` with the queue ID, an `accepted` boolean, and the reason. A released delivery can retry while Stalwart still holds it in its queue.
 
-## Open signup
+## Open signup on the test site
 
-Use a dedicated domain under your control for the release test. Verify ownership, create two mailboxes before changing MX, receive an outside message, send an internal message through MCP and read it in webmail, and send one external message to an inbox you control. Check the shared reservation ledger. Test stale and duplicate Stripe events and confirm that a paid invoice leaves an operator-disabled mailbox disabled.
+Set `MTNMAIL_TEST_SIGNUP_ORIGIN` to the exact HTTPS origin already configured in `MTNMAIL_PUBLIC_ORIGIN`. Configure `MTNMAIL_STRIPE_MODE=test` with matching test keys, a test $1 USD monthly price, and an enabled test webhook using the events below. The relay, identity, HTTPS, and sending checks still apply.
 
-Set `MTNMAIL_STRIPE_MODE=live` with matching live keys and a live $1 USD monthly price. Configure `/webhooks/stripe` with its live signing secret and these events.
+Run the launch check, set `MTNMAIL_PUBLIC_SIGNUP=1`, and restart the service. Use a Stripe test card in Checkout and domains and inboxes you control for mail tests. Set `MTNMAIL_PUBLIC_SIGNUP=0` and restart to pause signup when testing ends.
+
+## Open production signup
+
+Use a dedicated domain under your control for the release test. Publish the full DNS checklist and wait for DNS and Brevo verification. Start billing, create two mailboxes, receive an outside message, send an internal message through MCP and read it in webmail, and send one external message to an inbox you control. Check the shared reservation ledger. Test stale and duplicate Stripe events and confirm that a paid invoice leaves an operator-disabled mailbox disabled.
+
+Unset `MTNMAIL_TEST_SIGNUP_ORIGIN`. Set `MTNMAIL_STRIPE_MODE=live` with matching live keys and a live $1 USD monthly price. Configure `/webhooks/stripe` with its live signing secret and these events.
 
 - `checkout.session.completed`
 - `customer.subscription.created`

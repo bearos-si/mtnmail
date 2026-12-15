@@ -1,6 +1,6 @@
 import type { Subscription } from "./billing.js";
 import { EXTERNAL_PER_DAY, EXTERNAL_PER_WEEK, MAX_DOMAINS, MAX_MAILBOXES_PER_DOMAIN, TRIAL_DAYS } from "./config.js";
-import { escapeHtml as esc } from "./pages.js";
+import { escapeHtml as esc, passwordConfirmationInput, passwordConfirmationScript } from "./pages.js";
 
 const style = `<style>
 :root { color-scheme: light; --ink:#17253a; --muted:#4f5e73; --blue:#0754bf; --canvas:#f3f6fa; --line:#d8e2ef; }
@@ -72,7 +72,9 @@ function sitePage(title: string, body: string, accountLabel: string): string {
   </body></html>`;
 }
 
-export function landingPage(input: { signupOpen: boolean; signedIn: boolean; stripeEnabled: boolean }): string {
+export function landingPage(input: { signupOpen: boolean; signedIn: boolean; stripeMode: "test" | "live" | null }): string {
+  const trialCard = input.stripeMode === "test" ? " Use a Stripe test card. No charges apply."
+    : input.stripeMode === "live" ? " A card is required to start the trial." : "";
   const start = input.signedIn
     ? `<a class="pill" href="/users">Manage your domains</a>`
     : input.signupOpen
@@ -88,7 +90,7 @@ export function landingPage(input: { signupOpen: boolean; signedIn: boolean; str
       </div>
       <aside class="card plan">
         <h2>$1 <span>USD per mailbox per month</span></h2>
-        <p>Start with a ${TRIAL_DAYS}-day trial.${input.stripeEnabled ? " A card is required to start the trial." : ""} Adding a domain is free.</p>
+        <p>Start with a ${TRIAL_DAYS}-day trial.${trialCard} Adding a domain is free.</p>
         <ul>
           <li>1 GiB of mail storage per mailbox</li>
           <li>${EXTERNAL_PER_DAY} external sends per day and ${EXTERNAL_PER_WEEK} per week per mailbox</li>
@@ -113,7 +115,7 @@ type Account = {
   email: string;
   csrf: string;
   needsEmailVerification: boolean;
-  domains: { id: string; name: string; state: string; ownershipVerified: boolean }[];
+  domains: { id: string; name: string; state: string }[];
   mailboxCount: number;
   subscription: Subscription | null;
 };
@@ -127,6 +129,7 @@ type UsersPage = {
   error: string;
   notice: string;
   signupOpen: boolean;
+  stripeTestMode?: boolean;
   googleClientId: string | null;
   nonce: string;
   domainName?: string;
@@ -201,10 +204,12 @@ function accountEntry(input: UsersPage, feedback: string): string {
     : `${google}<form class="stack" method="post" action="${reset ? "/users/reset" : "/users/session"}">
         ${reset ? "" : `<input type="hidden" name="mode" value="${input.view}">`}
         ${email}${reset ? "" : password}
+        ${signup ? passwordConfirmationInput + passwordConfirmationScript : ""}
         <button class="pill" type="submit">${signup ? "Create account" : reset ? "Send reset link" : "Sign in"}</button>
       </form>`;
   return `<div class="card">
     <h1>${heading}</h1><p>${intro}</p>
+    ${signup && input.signupOpen && input.stripeTestMode ? '<p class="note">This is a test site. Use a Stripe test card when you reach Checkout.</p>' : ""}
     ${feedback}${form}
     ${input.view === "signin" && input.passwordReset ? `<p class="note"><a href="/users?view=reset">Forgot your password?</a></p>` : ""}
     ${other}
@@ -213,26 +218,32 @@ function accountEntry(input: UsersPage, feedback: string): string {
 }
 
 function domainSetup(account: Account, stripeEnabled: boolean, name: string): string {
-  const verified = account.domains.find((domain) => domain.ownershipVerified || domain.state === "verified");
+  const verified = account.domains.find((domain) => domain.state === "verified");
   const waiting = account.domains[0];
   const addForm = `<p class="note">Use a domain you own and can edit in your DNS provider.</p>
-    <form class="stack" method="post" action="/domains">
+    <form class="stack" method="post" action="/domains" data-domain-create>
       <input type="hidden" name="csrf" value="${esc(account.csrf)}">
       <input type="hidden" name="next" value="users">
       <label>Domain name <input type="text" name="name" value="${esc(name)}" placeholder="example.com" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
       <div><button class="pill" type="submit">Add domain</button></div>
-    </form>`;
+      <p class="note" role="status" hidden>Detecting your DNS provider and preparing your records…</p>
+    </form>
+    <script>
+      document.querySelector("[data-domain-create]").addEventListener("submit", (event) => {
+        event.currentTarget.querySelector('[role="status"]').hidden = false;
+      });
+    </script>`;
   if (!waiting) return `<section class="card"><h2>Add your domain</h2>${addForm}</section>`;
 
-  const pendingCutover = account.domains.find((domain) => domain.ownershipVerified && domain.state === "verifying");
+  const pendingCutover = account.domains.find((domain) => domain.state === "verifying");
   const next = account.mailboxCount
     ? pendingCutover ? `<section class="card"><h2>Connect mail delivery</h2><p>Open <strong>${esc(pendingCutover.name)}</strong> to finish setting up its mail records.</p><a class="pill" href="/domains/${esc(pendingCutover.id)}">Open domain setup</a></section>` : ""
     : verified
-    ? `<section class="card"><h2>Set up your first mailbox</h2><p>You’ve verified ownership. Finish setup for <strong>${esc(verified.name)}</strong>.</p><a class="pill" href="/domains/${esc(verified.id)}">Set up a mailbox</a></section>`
-    : `<section class="card"><h2>Verify your domain</h2><p>Add the ownership TXT record for <strong>${esc(waiting.name)}</strong>. Once it’s verified, you can set up a mailbox.</p><a class="pill" href="/domains/${esc(waiting.id)}">View DNS records</a></section>`;
+    ? `<section class="card"><h2>Set up your first mailbox</h2><p>Continue setup for <strong>${esc(verified.name)}</strong>.</p><a class="pill" href="/domains/${esc(verified.id)}">Set up a mailbox</a></section>`
+    : `<section class="card"><h2>Set up DNS</h2><p>Add the email records for <strong>${esc(waiting.name)}</strong> to get started.</p><a class="pill" href="/domains/${esc(waiting.id)}">View DNS records</a></section>`;
   const domains = account.domains.map((domain) => `<div class="domain">
     <a class="domain-name" href="/domains/${esc(domain.id)}">${esc(domain.name)}</a>
-    <span class="note">${domain.state === "verified" ? "Mail connected" : domain.ownershipVerified ? "Ownership verified" : "Waiting for ownership verification"}</span>
+    <span class="note">${domain.state === "verified" ? "Domain verified" : "DNS setup in progress"}</span>
   </div>`).join("");
   const more = account.domains.length < MAX_DOMAINS
     ? `<details class="card"${name ? " open" : ""}><summary>Add another domain</summary>${addForm}</details>`
