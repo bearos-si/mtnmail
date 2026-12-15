@@ -104,6 +104,19 @@ export async function ensureDomain(config: StalwartConfig, name: string, dkimPri
     id = createdId(created.c, "domain");
   }
   await ensureDkim(config, id, dkimPrivatePem);
+
+  // Stalwart 0.16.16 can retain a cached domain miss after creation. Clear it
+  // before MTNMail records this domain as provisioned, including on retries.
+  const refreshed = await jmap(config, [[
+    "x:Action/set",
+    { create: { refresh: { "@type": "InvalidateNegativeCaches" } } },
+    "refresh",
+  ]]);
+  assertSet(refreshed.refresh, "Domain lookup refresh");
+  const completed = refreshed.refresh?.created;
+  if (!completed || !Object.hasOwn(completed, "refresh")) {
+    throw new StalwartFailure(502, "The mail server did not confirm the domain lookup refresh.");
+  }
   return id;
 }
 
