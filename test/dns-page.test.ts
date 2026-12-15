@@ -15,6 +15,7 @@ function html(provider: "namecom" | "hostinger" | "godaddy" | null, nameservers:
     name: "asdfs.site",
     state: "verifying",
     dnsVerified: false,
+    billingEnabled: false,
     observed: "",
     records,
     devTools: false,

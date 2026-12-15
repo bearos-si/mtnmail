@@ -385,7 +385,7 @@ test("API setup publishes MX last and starts Brevo verification only once DNS ma
   const verified = await request({ action: "recheck" });
   assert.equal(verified.json().state, "verified");
   const ready = await liveApp.inject({ url: `/domains/${id}`, headers: { cookie: auth.cookie } });
-  assert.match(ready.body, /Your DNS records and email setup passed verification/);
+  assert.match(ready.body, /class="status-ready">Domain verified/);
   assert.doesNotMatch(ready.body, /\bBrevo\b/);
   const mailbox = await request({ action: "mailbox", local: "hello", password: "test-mailbox-secret" });
   assert.equal(mailbox.statusCode, 200, mailbox.body);
@@ -449,6 +449,7 @@ test("the account page walks a new admin through setup", async () => {
   const page = await app.inject({ method: "GET", url: "/users", headers: { cookie: auth.cookie } });
   assert.equal(page.statusCode, 200, page.body);
   assert.match(page.body, /<h2>Add your domain<\/h2>/);
+  assert.match(page.body, /aria-current="step">\s*<span[^>]+><\/span><span>Domain<\/span>/);
   assert.match(page.body, /name="name".*placeholder="example.com"/);
   assert.doesNotMatch(page.body, /Set up your first mailbox/);
 
@@ -466,11 +467,13 @@ test("the account page walks a new admin through setup", async () => {
   assert.equal((status.json() as { state: string }).state, "verifying");
   const waiting = await app.inject({ method: "GET", url: "/users", headers: { cookie: auth.cookie } });
   assert.match(waiting.body, /View DNS records/);
+  assert.match(waiting.body, /aria-current="step">\s*<span[^>]+><\/span><span>DNS<\/span>/);
 
   const marked = await json("POST", `/domains/${domainId}`, auth.cookie, auth.csrf, { action: "dev-publish" });
   assert.equal((marked.json() as { state: string }).state, "verified", marked.body);
   const afterVerify = await app.inject({ method: "GET", url: "/users", headers: { cookie: auth.cookie } });
   assert.match(afterVerify.body, /Set up your first mailbox/);
+  assert.match(afterVerify.body, /aria-current="step">\s*<span[^>]+><\/span><span>Mailbox<\/span>/);
 
   const mailbox = await json("POST", `/domains/${domainId}`, auth.cookie, auth.csrf, { action: "mailbox", local: "new", password: "mailbox-secret", senderName: "  José, Support  " });
   assert.equal(mailbox.statusCode, 200, mailbox.body);
@@ -545,6 +548,7 @@ test("Checkout returns to the verified domain before showing the mailbox form", 
     await json("POST", domainPath, auth.cookie, auth.csrf, { action: "dev-publish" });
     const open = await billingApp.inject({ url: domainPath, headers: { cookie: auth.cookie } });
     assert.match(open.body, /Continue to Checkout/);
+    assert.match(open.body, /aria-current="step">\s*<span[^>]+><\/span><span>Billing<\/span>/);
     assert.doesNotMatch(open.body, /Create mailbox<\/button>/);
     const fetchMock = t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
       const form = options.body as URLSearchParams;

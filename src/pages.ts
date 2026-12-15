@@ -1,6 +1,7 @@
 import { EXTERNAL_PER_DAY, EXTERNAL_PER_WEEK, TRIAL_DAYS } from "./config.js";
 import { providerGuide, type CredentialScheme } from "./dns-guide.js";
 import { relativeHost, type DnsProviderName } from "./dns-provider.js";
+import { onboardingHeader, onboardingStyle, setupProgress } from "./onboarding.js";
 import type { DnsRecord } from "./records.js";
 
 export function escapeHtml(value: string): string {
@@ -207,18 +208,54 @@ const css = `
   }
 `;
 
-function page(title: string, body: string, nav = ""): string {
+const domainStyle = `
+  .onboarding .narrow { width: min(100%, 540px); margin: 0 auto; }
+  .onboarding .card > .group { border: 1px solid var(--border); border-radius: 12px; box-shadow: none; }
+  .onboarding .group { box-shadow: none; }
+  .onboarding .setup-content > details.card { margin-top: 16px; }
+  .onboarding .address-input {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0;
+    border: 1px solid var(--input-border); border-radius: 12px;
+  }
+  .onboarding .address-input input[type="text"] { min-width: 0; border: 0; }
+  .onboarding .address-input:focus-within { border-color: var(--blue); outline: 2px solid #0066cc; outline-offset: 3px; }
+  .onboarding .address-input input:focus-visible { outline: none; }
+  .onboarding .address-input span {
+    max-width: min(50vw, 18rem); padding: 4px 12px; border-left: 1px solid var(--border);
+    color: var(--muted); font-size: 14px; overflow-wrap: anywhere;
+  }
+  .onboarding .split > div { min-width: 0; }
+  .onboarding .dns-segments { max-width: 320px; padding: 4px; }
+  .onboarding .dns-segments label { min-height: 40px; }
+  .provider-note { padding: 12px 14px; border-radius: 12px; background: var(--canvas); margin-bottom: 18px; }
+  .provider-note p { margin: 0; }
+  .provider-note .meta { margin-top: 4px; overflow-wrap: anywhere; }
+  .onboarding .provider-note.detected { background: #eef7f2; color: #226044; }
+  .onboarding .provider-note.detected .meta { color: #3b6754; }
+  .onboarding .status-ready { color: #226044; font-weight: 600; }
+  .onboarding .dns-panel > form { margin-top: 16px; }
+  .onboarding .records th:nth-child(2) { width: 29%; }
+  #dns-records > .meta:last-child { margin-top: 14px; }
+  @media (max-width: 640px) {
+    .onboarding .records th, .onboarding .records td { padding: 8px 6px; }
+    .onboarding .records th:first-child { width: 44px; }
+    .onboarding .records code { font-size: 12px; }
+    .onboarding .records .record { padding: 6px; }
+  }
+`;
+
+function page(title: string, body: string, nav = "", theme?: "onboarding"): string {
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)}</title>
-  <style>${css}</style>
+  <style>${css}${theme ? onboardingStyle + domainStyle : ""}</style>
 </head>
-<body>
-  <header class="nav"><a class="brand" href="/">Mtnmail</a><div>${nav}</div></header>
-  <main>${body}</main>
+<body${theme ? ' class="onboarding"' : ""}>
+  ${theme ? onboardingHeader(nav ? "Manage domains" : "Account sign in", nav) : `<header class="nav"><a class="brand" href="/">Mtnmail</a><div>${nav}</div></header>`}
+  <main${theme ? ' class="portal-main"' : ""}>${body}</main>
 </body>
 </html>`;
 }
@@ -256,21 +293,21 @@ export function guestPage(title: string, error: string, mode: "login" | "registe
     title,
     `<section class="narrow">
       ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
+      <div class="portal-heading"><h1>${heading}</h1><p>${mode === "login" ? "Sign in to manage your domains, mailboxes, and billing." : "Use an email address you already have."}</p></div>
       <div class="card">
-        <p class="eyebrow">Mtnmail</p>
-        <h1>${heading}</h1>
-        <p class="lede">${mode === "login" ? "This account manages domains and addresses. It does not open a mailbox." : "Use the email you want on the subscription and the domain records."}</p>
         <form method="post" action="${mode === "login" ? "/login" : "/register"}">
-          <label>Email</label>
-          <input name="email" type="email" autocomplete="username" required>
-          <label>Password</label>
-          <input name="password" type="password" autocomplete="${mode === "login" ? "current-password" : "new-password"}" required>
+          <label for="guest-email">Email</label>
+          <input id="guest-email" name="email" type="email" autocomplete="username" required>
+          <label for="guest-password">Password</label>
+          <input id="guest-password" name="password" type="password" autocomplete="${mode === "login" ? "current-password" : "new-password"}" required>
           ${mode === "register" ? passwordConfirmationInput + passwordConfirmationScript : ""}
           <div class="actions"><button class="block" type="submit">${mode === "login" ? "Sign in" : "Create account"}</button></div>
         </form>
         <div class="links">${other}<a href="/mtnmail/">Open a mailbox</a></div>
       </div>
     </section>`,
+    "",
+    "onboarding",
   );
 }
 
@@ -294,20 +331,19 @@ export function domainListPage(input: {
     "Domains",
     `${input.banner ? `<p class="banner">${escapeHtml(input.banner)}</p>` : ""}
     ${input.error ? `<p class="error">${escapeHtml(input.error)}</p>` : ""}
-    <p class="eyebrow">Signed in as ${escapeHtml(input.email)}</p>
-    <h1>Domains</h1>
-    <p class="lede">Connect a domain you own, then create mailboxes on it.</p>
+    <div class="portal-heading"><h1>Domains</h1><p>Signed in as ${escapeHtml(input.email)}</p></div>
     <div class="group">${rows || `<div class="row"><span class="meta">No domains yet.</span></div>`}</div>
     <div class="card">
       <h2 style="margin-top:0">Add a domain</h2>
       <form method="post" action="/domains">
         <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
         <label for="domain-name">Domain name</label>
-        <input id="domain-name" name="name" placeholder="example.com" autocapitalize="none" spellcheck="false" required>
+        <input id="domain-name" name="name" type="text" placeholder="example.com" autocapitalize="none" spellcheck="false" required>
         <div class="actions"><button type="submit">Add domain</button></div>
       </form>
     </div>`,
     signOut(input.csrf),
+    "onboarding",
   );
 }
 
@@ -317,6 +353,7 @@ export function domainPage(input: {
   name: string;
   state: string;
   dnsVerified: boolean;
+  billingEnabled: boolean;
   billingTestMode?: boolean;
   observed: string;
   apiSelected?: boolean;
@@ -334,6 +371,7 @@ export function domainPage(input: {
 }): string {
   const verifying = input.state !== "verified";
   const billingPending = !verifying && !input.billingReady && input.billingReturn === "success";
+  const stage = verifying ? "dns" : !input.billingReady ? "billing" : input.createdAddress ? "complete" : "mailbox";
   const boxes = input.mailboxes
     .map((box) => `<div class="row">
       <div class="stack">
@@ -366,13 +404,13 @@ export function domainPage(input: {
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
       <input type="hidden" name="action" value="mailbox">
       <label for="mailbox-name">Mailbox name</label>
-      <div class="address-input"><input id="mailbox-name" name="local" value="${escapeHtml(input.local?.slice(0, 64) ?? "")}" placeholder="hello" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="mailbox-domain" required><span id="mailbox-domain">@${escapeHtml(input.name)}</span></div>
+      <div class="address-input"><input id="mailbox-name" name="local" type="text" value="${escapeHtml(input.local?.slice(0, 64) ?? "")}" placeholder="hello" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="mailbox-domain" required><span id="mailbox-domain">@${escapeHtml(input.name)}</span></div>
       <div class="split">
         <div><label for="mailbox-password">Mailbox password</label><input id="mailbox-password" name="password" type="password" autocomplete="new-password" minlength="8" aria-describedby="mailbox-hint" required><span id="mailbox-hint" class="meta">Use at least 8 characters.</span></div>
         <div>${passwordConfirmationInput}</div>
       </div>
       <label for="sender-name">Sender name <span class="meta">(optional)</span></label>
-      <input id="sender-name" name="senderName" value="${escapeHtml(input.senderName?.slice(0, 100) ?? "")}" placeholder="Alex Morgan or Support" maxlength="100" aria-describedby="sender-name-hint">
+      <input id="sender-name" name="senderName" type="text" value="${escapeHtml(input.senderName?.slice(0, 100) ?? "")}" placeholder="Alex Morgan or Support" maxlength="100" aria-describedby="sender-name-hint">
       <p class="meta" id="sender-name-hint">Recipients see this name in their inbox. Leave it blank to use the email address.</p>
       <div class="actions"><button type="submit">Create mailbox</button></div>
       ${passwordConfirmationScript}
@@ -399,17 +437,16 @@ export function domainPage(input: {
     : "";
   const dnsSetup = input.dns ? domainDnsSetup({ ...input, ...input.dns })
     : `<section class="card"><h2>Set up DNS</h2>
-        <p role="status" id="dns-detection">Detecting your DNS provider…</p>
+        <p class="setup-loading" role="status" id="dns-detection"><span class="setup-spinner" aria-hidden="true"></span>Detecting your DNS provider…</p>
         <noscript><a href="?dns=1">Find my DNS setup options</a></noscript></section>`;
-  return page(input.name, `
-    <p class="domain-links"><a href="/users">Manage domains</a></p>
-    <h1 class="domain-name">${escapeHtml(input.name)}</h1>
-    <p><span class="pill ${verifying ? "" : "ready"}">${verifying ? "Verification in progress" : "Domain verified"}</span></p>
+  return page(`${input.name} | MTNMail`, `
+    <div class="portal-heading"><h1 class="domain-name">${escapeHtml(input.name)}</h1></div>
+    ${verifying || !input.mailboxes.length || !input.billingReady || input.createdAddress ? setupProgress(stage, input.billingEnabled) : ""}
+    <div class="setup-layout"><div class="setup-content">
     ${input.error ? `<p class="error" role="alert">${escapeHtml(input.error)}</p>` : ""}
     ${billingNotice ? `<p class="banner" role="status">${billingNotice}</p>` : ""}
     ${input.revealedKey ? `<p class="banner">Copy this API key now. You’ll only see it once.<br><span class="mono">${escapeHtml(input.revealedKey)}</span></p>` : ""}
     ${verifying ? `<div id="dns-setup">${dnsSetup}</div>` : `
-      <p class="meta">Your DNS records and email setup passed verification.</p>
       ${created}
       ${input.billingReady ? mailboxForm : billing}
       <details class="card"><summary>View DNS records</summary>${dnsRecordsTable(input.records, input.name)}</details>`
@@ -423,6 +460,11 @@ export function domainPage(input: {
       </div>
     </details>
     ${input.devTools && verifying ? `<form class="actions" method="post" action=""><input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}"><input type="hidden" name="action" value="dev-publish"><button class="secondary" type="submit">Mark records published (dev)</button></form>` : ""}
+    </div><aside class="setup-summary" aria-labelledby="domain-summary"><h2 id="domain-summary">Domain details</h2>
+      <dl><div><dt>DNS</dt><dd${verifying ? "" : ' class="status-ready"'}>${verifying ? "Verification in progress" : "Domain verified"}</dd></div>
+      ${input.billingEnabled ? `<div><dt>Billing</dt><dd>${verifying ? "Available after verification" : input.billingReady ? "Ready" : billingPending ? "Confirming payment setup" : "Setup required"}</dd></div>` : ""}
+      <div><dt>Mailboxes</dt><dd>${input.mailboxes.length}</dd></div></dl>
+    </aside></div>
     <script>
       document.addEventListener("click", async (event) => {
         const button = event.target.closest("[data-copy]");
@@ -440,6 +482,8 @@ export function domainPage(input: {
     </script>
     ${verifying ? dnsSetupScript : ""}
     ${statusScript}`,
+    signOut(input.csrf),
+    "onboarding",
   );
 }
 
@@ -490,9 +534,9 @@ export function domainDnsSetup(input: {
   </div>` : manual;
   return `<section class="card" id="dns-records" data-dns-ready="${Boolean(records.length)}">
     <h2>Set up DNS</h2>
-    <p>${guide ? `DNS provider detected. You manage DNS at <strong>${escapeHtml(guide.label)}</strong>.`
+    <div class="provider-note${guide ? " detected" : ""}"><p>${guide ? `DNS provider detected. You manage DNS at <strong>${escapeHtml(guide.label)}</strong>.`
       : "We couldn’t identify a supported DNS provider. You can add the records manually."}</p>
-    ${nameservers ? `<p class="meta">Nameservers ${escapeHtml(nameservers)}</p>` : ""}
+      ${nameservers ? `<p class="meta">Nameservers ${escapeHtml(nameservers)}</p>` : ""}</div>
     <p id="domain-observed" role="status">${escapeHtml(observed || (input.dnsVerified ? "DNS records verified. Finishing domain verification…"
       : records.length ? "Choose how to add your records. We’ll check your DNS and verify your domain for email."
       : "Preparing your DNS records…"))}</p>

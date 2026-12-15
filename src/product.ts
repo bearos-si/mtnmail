@@ -82,7 +82,10 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
       : params.get("billing") === "canceled" ? "Checkout was canceled. You can restart it from your domain page."
         : params.get("billing") === "error" ? "Could not open Checkout. Try again from your domain page." : "";
     return reply.type("text/html").send(usersPage({
-      account: { email: account.email, csrf: session.csrf, domains, mailboxCount: mailboxes.rows[0]?.n ?? 0, subscription, needsEmailVerification },
+      account: {
+        email: account.email, csrf: session.csrf, domains, mailboxCount: mailboxes.rows[0]?.n ?? 0,
+        billingReady: !config.stripe || hasActiveSubscription(subscription, config.stripe.mode), subscription, needsEmailVerification,
+      },
       view: "signin",
       email: "",
       stripeEnabled: Boolean(config.stripe),

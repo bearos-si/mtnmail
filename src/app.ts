@@ -499,6 +499,7 @@ async function renderDomain(
     name: domain.name,
     state: domain.state,
     dnsVerified: domain.dns_verified,
+    billingEnabled: Boolean(config.stripe),
     apiSelected: Boolean(domain.dns_api_published_at),
     billingTestMode: config.stripe?.mode !== "live",
     observed: svc.publicDnsObservation(domain.dns_observed),
