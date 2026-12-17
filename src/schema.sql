@@ -167,6 +167,12 @@ CREATE TABLE IF NOT EXISTS platform_settings (
   webhook_secret text NOT NULL
 );
 
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS mx_host text;
+UPDATE domains
+SET mx_host = 'mx.' || platform_settings.platform_domain
+FROM platform_settings
+WHERE platform_settings.id = 1 AND domains.mx_host IS NULL;
+
 CREATE TABLE IF NOT EXISTS superadmins (
   id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   password_hash text NOT NULL

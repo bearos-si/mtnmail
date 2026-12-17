@@ -1,4 +1,4 @@
-import { EXTERNAL_PER_DAY, EXTERNAL_PER_WEEK, TRIAL_DAYS } from "./config.js";
+import { EXTERNAL_PER_DAY, EXTERNAL_PER_WEEK, TRIAL_DAYS, type StalwartPasswordPolicy } from "./config.js";
 import { providerGuide, type CredentialScheme } from "./dns-guide.js";
 import { relativeHost, type DnsProviderName } from "./dns-provider.js";
 import { onboardingHeader, onboardingStyle, setupProgress } from "./onboarding.js";
@@ -140,6 +140,7 @@ const css = `
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
   form.inline { display: inline; }
   .split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .password-requirements { margin: 8px 0 0; padding-left: 1.2em; }
   ol.steps { margin: 8px 0 0; padding-left: 1.2em; color: var(--secondary); }
   ol.steps li { margin: 6px 0; }
   a.button { display: inline-flex; align-items: center; text-decoration: none; }
@@ -176,7 +177,7 @@ const css = `
     border-radius: 12px; background: #f0f6ff;
   }
   .dns-activity, #dns-error { scroll-margin-top: 68px; }
-  .dns-activity[hidden], .dns-activity progress[hidden] { display: none; }
+  .dns-activity[hidden], .dns-activity progress[hidden], .dns-activity .dns-spinner[hidden] { display: none; }
   .dns-activity strong { display: block; font-size: 15px; }
   .dns-activity p { margin: 3px 0 0; }
   .dns-activity progress {
@@ -353,6 +354,7 @@ export function domainPage(input: {
   name: string;
   state: string;
   dnsVerified: boolean;
+  mailboxPasswordPolicy?: StalwartPasswordPolicy;
   billingEnabled: boolean;
   billingTestMode?: boolean;
   observed: string;
@@ -397,6 +399,8 @@ export function domainPage(input: {
   const billingNotice = input.billingReturn === "canceled" ? "Checkout was canceled. You can start again below."
     : input.billingReturn === "error" ? "Could not open Checkout. Try again."
       : input.billingReturn === "success" && input.billingReady ? "Billing is ready. You can create a mailbox." : "";
+  const passwordPolicy = input.mailboxPasswordPolicy;
+  const passwordLengthHint = Math.max(8, passwordPolicy?.minBytes ?? 8);
   const mailboxForm = `<section class="card">
     <h2>${input.mailboxes.length ? "Add a mailbox" : "Create your first mailbox"}</h2>
     <p>Choose the address and password the mailbox user will use to sign in.</p>
@@ -406,7 +410,15 @@ export function domainPage(input: {
       <label for="mailbox-name">Mailbox name</label>
       <div class="address-input"><input id="mailbox-name" name="local" type="text" value="${escapeHtml(input.local?.slice(0, 64) ?? "")}" placeholder="hello" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="mailbox-domain" required><span id="mailbox-domain">@${escapeHtml(input.name)}</span></div>
       <div class="split">
-        <div><label for="mailbox-password">Mailbox password</label><input id="mailbox-password" name="password" type="password" autocomplete="new-password" minlength="8" aria-describedby="mailbox-hint" required><span id="mailbox-hint" class="meta">Use at least 8 characters.</span></div>
+        <div>
+          <label for="mailbox-password">Mailbox password</label>
+          <input id="mailbox-password" name="password" type="password" autocomplete="new-password" minlength="8" aria-describedby="mailbox-hint" required>
+          <ul id="mailbox-hint" class="meta password-requirements">
+            <li>Use at least ${passwordLengthHint} characters.</li>
+            ${passwordPolicy?.requiresStrength ? "<li>Choose a password that’s hard to guess. Try a few unrelated words and skip patterns like “qwerty.”</li>" : ""}
+            <li>Type the same password in both boxes.</li>
+          </ul>
+        </div>
         <div>${passwordConfirmationInput}</div>
       </div>
       <label for="sender-name">Sender name <span class="meta">(optional)</span></label>
@@ -516,6 +528,7 @@ export function domainDnsSetup(input: {
   </section>`;
   const api = guide
     ? `<section id="dns-api-panel" class="dns-panel" aria-label="DNS setup with an API credential">
+        <div id="dns-api-recheck"${input.apiSelected ? "" : " hidden"}>${checkForm(csrf, "Check verification now")}</div>
         <p>Mtnmail uses your API credential to publish the records at ${escapeHtml(guide.label)} and check them for you. We discard the credential after use.</p>
         ${guide.schemes.map((scheme) => credentialForm(csrf, guide.provider, scheme)).join("")}
         <details><summary>Get a ${escapeHtml(guide.label)} API credential</summary>
@@ -537,7 +550,7 @@ export function domainDnsSetup(input: {
     <div class="provider-note${guide ? " detected" : ""}"><p>${guide ? `DNS provider detected. You manage DNS at <strong>${escapeHtml(guide.label)}</strong>.`
       : "We couldn’t identify a supported DNS provider. You can add the records manually."}</p>
       ${nameservers ? `<p class="meta">Nameservers ${escapeHtml(nameservers)}</p>` : ""}</div>
-    <p id="domain-observed" role="status">${escapeHtml(observed || (input.dnsVerified ? "DNS records verified. Finishing domain verification…"
+    <p id="domain-observed" role="status">${escapeHtml(observed || (input.dnsVerified ? "DNS records verified. Checking email sending authentication…"
       : records.length ? "Choose how to add your records. We’ll check your DNS and verify your domain for email."
       : "Preparing your DNS records…"))}</p>
     <p id="dns-error" class="error" role="alert" hidden></p>
@@ -553,7 +566,13 @@ export function domainDnsSetup(input: {
       <p class="meta"><strong>Moving email from another provider?</strong> Changing MX directs new mail to Mtnmail. Messages can bounce until the matching mailboxes exist. Make the change when you can finish setup right away.</p>
       ${methods}
       ${guide ? "" : '<p class="meta">API setup is available for Name.com, Hostinger, and GoDaddy.</p>'}
-      <p class="meta">DNS changes can take time. We retry verification automatically.</p>
+      <details><summary>What we verify</summary>
+        <ol class="steps">
+          <li><strong>Public DNS.</strong> We check that your full checklist is visible, including the MX record for receiving mail and the records that prove you control the domain.</li>
+          <li><strong>Email sending authentication.</strong> Once DNS matches, we ask our sending service to authenticate your domain and check that it confirms your sending setup.</li>
+        </ol>
+        <p class="meta">Once you start verification, we retry automatically. You can close this page and come back later.</p>
+      </details>
     ` : checkForm(csrf, "Check again")}
   </section>`;
 }
@@ -566,7 +585,7 @@ const dnsSetupScript = `<script>
   let pollTimer;
   let pollVersion = 0;
 
-  function showActivity(title, detail, progress) {
+  function showActivity(title, detail, progress, busy = true) {
     const activity = document.getElementById("dns-activity");
     if (!activity) return;
     const titleLine = document.getElementById("dns-activity-title");
@@ -574,6 +593,7 @@ const dnsSetupScript = `<script>
     const bar = document.getElementById("dns-activity-progress");
     if (titleLine.textContent !== title) titleLine.textContent = title;
     if (detailLine.textContent !== detail) detailLine.textContent = detail;
+    activity.querySelector(".dns-spinner").hidden = !busy;
     bar.hidden = !progress;
     if (progress) {
       bar.max = progress.total;
@@ -588,10 +608,10 @@ const dnsSetupScript = `<script>
         showActivity("Publishing DNS records", progress.completed + " of " + progress.total + " DNS updates applied.", progress);
         break;
       case "checking":
-        showActivity("Checking DNS records", "We’re looking for the updated records in public DNS.");
+        showActivity("Checking public DNS", "Your DNS provider accepted the updates. We’re checking that all the records match.");
         break;
       case "verifying":
-        showActivity("Verifying your domain", "Your DNS records match. We’re finishing your email setup.");
+        showActivity("Authenticating email sending", "Your DNS records match. Our sending service is checking your domain.");
         break;
       default:
         showActivity("Connecting to your DNS provider", "We’re checking your credential and reading the existing records.");
@@ -635,6 +655,8 @@ const dnsSetupScript = `<script>
     const statusLine = document.getElementById("domain-observed");
     const errorLine = document.getElementById("dns-error");
     if (!statusLine) return;
+    const recheck = document.getElementById("dns-api-recheck");
+    if (recheck) recheck.hidden = !status.dnsApiPublished;
     lockDnsActions(submitting || Boolean(status.dnsUpdate));
     if (status.dnsUpdate) {
       showUpdateStage(status.dnsUpdate);
@@ -642,9 +664,9 @@ const dnsSetupScript = `<script>
     }
     if (submitting || !errorLine.hidden) return;
     if (status.dnsVerified) {
-      showActivity("Finishing domain verification", "You can leave this page. We’ll keep checking in the background.");
+      showActivity("Waiting for sending authentication", "You can leave this page. We’ll keep checking in the background.", null, false);
     } else if (status.dnsApiPublished) {
-      showActivity("Waiting for DNS changes", "Your provider accepted the updates. We’ll keep checking in the background.");
+      showActivity("Waiting for public DNS", "Your provider accepted the updates. We’ll keep checking in the background.", null, false);
     } else {
       document.getElementById("dns-activity").hidden = true;
     }
@@ -663,7 +685,8 @@ const dnsSetupScript = `<script>
     errorLine.hidden = true;
     lockDnsActions(true);
     form.setAttribute("aria-busy", "true");
-    showUpdateStage({ stage: byApi ? "connecting" : "checking" });
+    if (byApi) showUpdateStage({ stage: "connecting" });
+    else showActivity("Checking verification", "We’ll check your public DNS and confirm your domain can send email.");
     document.getElementById("dns-activity").scrollIntoView({ block: "center" });
     pollVersion++;
     scheduleStatus(300);

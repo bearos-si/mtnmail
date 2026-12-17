@@ -6,8 +6,9 @@ import { buildApp, buildSuperadmin } from "./app.js";
 import { startGate } from "./gate.js";
 import { launchProviders } from "./launch.js";
 import { purgeExpiredMail } from "./mailstore.js";
-import { startMaintenance } from "./jobs.js";
+import { startDomainVerification, startMaintenance } from "./jobs.js";
 import { syncStalwartDomains } from "./service.js";
+import { readMailboxPasswordPolicy } from "./stalwart.js";
 
 function agentToken(): string {
   const path = "var/superadmin.token";
@@ -36,6 +37,11 @@ const purged = await asSystem(() => purgeExpiredMail(pool));
 if (purged > 0) console.log(`Purged ${purged} messages from mailboxes past their 14-day deletion window`);
 if (config.stalwart) {
   try {
+    config.stalwart.passwordPolicy = await readMailboxPasswordPolicy(config.stalwart);
+  } catch {
+    console.error("Could not load the Stalwart mailbox password policy");
+  }
+  try {
     const synced = await asSystem(() => syncStalwartDomains(pool, config));
     console.log(`Stalwart http://127.0.0.1:8080 domains synced ${synced}`);
   } catch (error) {
@@ -48,6 +54,7 @@ const superadmin = await buildSuperadmin(pool, agentToken(), config);
 const gate = await startGate(pool, config, config.gatePort);
 const maintenance = startMaintenance(pool, config);
 maintenance.unref();
+startDomainVerification(pool, config).unref();
 await app.listen({ host: config.host, port: config.port });
 await superadmin.listen({ host: "127.0.0.1", port: config.superadminPort });
 console.log(`Mtnmail app http://${config.host}:${config.port}`);

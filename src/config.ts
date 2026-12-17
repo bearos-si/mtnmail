@@ -6,6 +6,12 @@ export type StalwartConfig = {
   url: string;
   adminUser: string;
   adminPassword: string;
+  passwordPolicy?: StalwartPasswordPolicy;
+};
+
+export type StalwartPasswordPolicy = {
+  minBytes: number;
+  requiresStrength: boolean;
 };
 
 export type BrevoConfig = {

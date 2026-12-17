@@ -3,13 +3,14 @@ import { after, before, beforeEach, test } from "node:test";
 import { Resolver } from "node:dns/promises";
 import type { FastifyInstance } from "fastify";
 import { loadConfig, type Config } from "../src/config.js";
-import { cleanupBrevoRegistrations, deleteAdminAccount, linkIdentityAdmin, resolveUncertainDelivery, retryAccountDeletions, setDiskReader } from "../src/service.js";
+import { cleanupBrevoRegistrations, deleteAdminAccount, linkIdentityAdmin, recheckDueDomains, resolveUncertainDelivery, retryAccountDeletions, setDiskReader } from "../src/service.js";
 import { commitReservation, Refusal, reserve } from "../src/quota.js";
 import { createPool, resetDatabase, scoped } from "../src/db.js";
 import { buildApp } from "../src/app.js";
 import { acceptMail } from "../src/gate.js";
 import { applyStripeEvent } from "../src/billing.js";
 import { retainData } from "../src/jobs.js";
+import { readMailboxPasswordPolicy } from "../src/stalwart.js";
 import type pg from "pg";
 
 const databaseUrl = process.env.MTNMAIL_TEST_DATABASE_URL ?? "";
@@ -206,6 +207,7 @@ test("the mailbox creation form requires matching passwords", async () => {
   assert.match(mismatch.body, /Passwords must match/);
   assert.match(mismatch.body, /name="passwordConfirmation" type="password" autocomplete="new-password" required/);
   assert.match(mismatch.body, /value="support"/);
+  assert.match(mismatch.body, /aria-describedby="mailbox-hint" required>\s*<ul id="mailbox-hint"[^>]*>\s*<li>Use at least 8 characters\.<\/li>\s*<li>Type the same password in both boxes\.<\/li>/);
   assert.match(mismatch.body, /value="Support team"/);
   assert.doesNotMatch(mismatch.body, /mailbox-secret|different-secret/);
   assert.equal((await pool.query("SELECT id FROM mailboxes WHERE address = $1", ["support@owner.example"])).rowCount, 0);
@@ -213,6 +215,58 @@ test("the mailbox creation form requires matching passwords", async () => {
   const accepted = await submit(password);
   assert.equal(accepted.statusCode, 302);
   assert.match(String(accepted.headers.location), /created=support%40owner\.example/);
+});
+
+test("mailbox creation displays the Stalwart policy and explains rejected passwords", async (t) => {
+  const { auth, domainId } = await verifiedMailbox("password-policy@example.com", "password.example", "first");
+  await pool.query("UPDATE domains SET stalwart_id = 'domain-fixture' WHERE id = $1", [domainId]);
+
+  const responses: [string, Record<string, unknown>][] = [
+    ["x:Authentication/get", { list: [{ passwordMinLength: 12, passwordMinStrength: "three" }] }],
+    ["x:Domain/query", { ids: ["domain-fixture"] }],
+    ["x:Account/query", { ids: [] }],
+    ["x:Account/set", { notCreated: { mailbox: {
+      type: "invalidProperties", properties: ["secret"],
+      description: "Password is too weak. Short keyboard patterns are easy to guess. Use a longer keyboard pattern with more turns.",
+    } } }],
+    ["x:Domain/query", { ids: ["domain-fixture"] }],
+    ["x:Account/query", { ids: [] }],
+    ["x:Account/set", { notCreated: { mailbox: {
+      type: "invalidProperties", properties: ["secret"],
+      description: "Password must be at most 96 characters long.",
+    } } }],
+  ];
+  t.mock.method(globalThis, "fetch", async (_url: string | URL, init: RequestInit) => {
+    const { methodCalls: [[method, args, tag]] } = JSON.parse(String(init.body));
+    const response = responses.shift();
+    assert.ok(response);
+    assert.equal(method, response[0]);
+    if (method === "x:Authentication/get") assert.deepEqual(args.ids, ["singleton"]);
+    return Response.json({ methodResponses: [[method, response[1], tag]] });
+  });
+
+  const stalwart = { url: "http://127.0.0.1:8080", adminUser: "fixture", adminPassword: "fixture" };
+  const passwordPolicy = await readMailboxPasswordPolicy(stalwart);
+  const liveApp = await buildApp(pool, { ...config, stalwart: { ...stalwart, passwordPolicy } });
+  t.after(() => liveApp.close());
+  const submit = (password: string) => liveApp.inject({
+    method: "POST", url: `/domains/${domainId}`,
+    headers: { cookie: auth.cookie, "content-type": "application/x-www-form-urlencoded" },
+    payload: new URLSearchParams({
+      csrf: auth.csrf, action: "mailbox", local: "second", password, passwordConfirmation: password,
+    }).toString(),
+  });
+  const rejected = await submit("repeat-fixture");
+  assert.equal(rejected.statusCode, 400);
+  assert.match(rejected.body, /Password is too weak\. Short keyboard patterns are easy to guess\. Try a few unrelated words\./);
+  assert.match(rejected.body, /<li>Use at least 12 characters\.<\/li>/);
+  assert.match(rejected.body, /Choose a password that’s hard to guess/);
+  assert.doesNotMatch(rejected.body, /invalidProperties|repeat-fixture|\bbytes\b/);
+  const tooLong = await submit("🦦".repeat(25));
+  assert.equal(tooLong.statusCode, 400);
+  assert.match(tooLong.body, /This password is too long\. Try a shorter one\./);
+  assert.equal((await pool.query("SELECT id FROM mailboxes WHERE address = 'second@password.example'")).rowCount, 0);
+  assert.equal(responses.length, 0);
 });
 
 test("signup stays closed until the Brevo daily ceiling is set", async () => {
@@ -303,22 +357,50 @@ test("the first DNS checklist includes the sending records and MX", async () => 
   assert.equal(status.json().observed, "DNS records verified. Waiting for domain verification to finish.");
 });
 
+test("changing the default MX host applies to new domain setups", async () => {
+  const auth = await signUp("mx-cutover@example.com");
+  const existing = await json("POST", "/domains", auth.cookie, auth.csrf, { name: "existing.example" });
+  assert.equal(existing.statusCode, 200, existing.body);
+
+  await pool.query("UPDATE platform_settings SET platform_domain = 'mtnemail.org' WHERE id = 1");
+  const added = await json("POST", "/v1/domains", auth.cookie, auth.csrf, { name: "added.example" });
+  assert.equal(added.statusCode, 200, added.body);
+  assert.deepEqual(added.json().records.find((record: { type: string }) => record.type === "MX"), {
+    type: "MX", host: "added.example", value: "10 mx.mtnemail.org", source: "mtnmail",
+  });
+
+  const manual = await app.inject({
+    method: "GET", url: `/domains/${added.json().id}/dns-setup`, headers: { cookie: auth.cookie },
+  });
+  assert.equal(manual.statusCode, 200, manual.body);
+  assert.match(manual.body, /<td class="kind">MX<\/td><td><code>@<\/code><\/td>\s*<td><code class="record">mx\.mtnemail\.org<\/code><span class="meta">Priority 10<\/span>/);
+
+  const existingPlan = await app.inject({
+    method: "GET", url: `/v1/domains/${existing.json().id}`, headers: { cookie: auth.cookie },
+  });
+  assert.equal(existingPlan.statusCode, 200, existingPlan.body);
+  assert.equal(existingPlan.json().records.find((record: { type: string }) => record.type === "MX").value, "10 mx.mtnmail.test");
+});
+
 test("API setup publishes MX last and starts Brevo verification only once DNS matches", async (t) => {
   const auth = await signUp("dns-api@example.com");
   const name = "hosted-dns.example";
   const created = await json("POST", "/domains", auth.cookie, auth.csrf, { name });
   const { id, records: plan } = created.json() as { id: string; records: { type: string; host: string; value: string }[] };
-  const liveApp = await buildApp(pool, {
+  const liveConfig: Config = {
     ...config, brevoMode: "live",
     brevo: { accountEmail: "", apiKey: "fixture", smtpLogin: "fixture", smtpKey: "fixture" },
-  });
+  };
+  const liveApp = await buildApp(pool, liveConfig);
   t.after(() => liveApp.close());
   let published = false;
   let authenticated = false;
   t.mock.method(Resolver.prototype, "resolveNs", async () => ["ns1.name.com", "ns2.name.com"]);
   t.mock.method(Resolver.prototype, "resolveTxt", async (host: string) =>
     published ? plan.filter((row) => row.type === "TXT" && row.host === host).map((row) => [row.value]) : []);
-  t.mock.method(Resolver.prototype, "resolveMx", async () => published ? [{ priority: 10, exchange: "mx.mtnmail.test" }] : []);
+  t.mock.method(Resolver.prototype, "resolveMx", async function (this: Resolver) {
+    return published && this.getServers()[0] === "1.1.1.1" ? [{ priority: 10, exchange: "mx.mtnmail.test" }] : [];
+  });
   t.mock.method(Resolver.prototype, "resolveCname", async () => published ? ["b1.dkim.brevo.com."] : []);
   const records: { type: string; host: string }[] = [];
   const brevoCalls: string[] = [];
@@ -331,6 +413,7 @@ test("API setup publishes MX last and starts Brevo verification only once DNS ma
     if (endpoint.origin === "https://api.brevo.com") {
       assert.equal((await pool.query("SELECT dns_verified FROM domains WHERE id = $1", [id])).rows[0]!.dns_verified, true);
       brevoCalls.push(options.method ?? "");
+      if (options.method === "PUT") return Response.json({}, { status: authenticated ? 200 : 400 });
       return Response.json({ authenticated, verified: authenticated });
     }
     assert.equal(endpoint.origin, "https://api.name.com");
@@ -350,6 +433,7 @@ test("API setup publishes MX last and starts Brevo verification only once DNS ma
     method: "POST", url: `/domains/${id}`, payload,
     headers: { cookie: auth.cookie, accept: "application/json", "x-mtnmail-csrf": auth.csrf },
   });
+  assert.equal(await recheckDueDomains(pool, liveConfig), 0);
   const early = await request({ action: "recheck" });
   assert.equal(early.json().dnsVerified, false);
   assert.deepEqual(brevoCalls, []);
@@ -371,18 +455,22 @@ test("API setup publishes MX last and starts Brevo verification only once DNS ma
     { type: "TXT", host: "mtnmail._domainkey" }, { type: "CNAME", host: "brevo._domainkey" },
     { type: "TXT", host: "_dmarc" }, { type: "MX", host: "" },
   ]);
-  assert.deepEqual(brevoCalls, ["GET", "PUT", "GET"]);
+  assert.deepEqual(brevoCalls, ["PUT", "GET"]);
   assert.equal(response.json().dnsVerified, true);
   assert.equal(response.json().dnsApiPublished, true);
   assert.equal(response.json().state, "verifying");
-  assert.match(response.json().observed, /Waiting for domain verification/);
+  assert.match(response.json().observed, /Waiting for confirmation that your domain can send email/);
   const status = await liveApp.inject({ url: `/domains/${id}/status`, headers: { cookie: auth.cookie } });
   assert.equal(status.json().dnsUpdate, null);
   assert.equal(status.json().dnsApiPublished, true);
   const blocked = await request({ action: "mailbox", local: "hello", password: "test-mailbox-secret" });
   assert.equal(blocked.statusCode, 400, blocked.body);
+  assert.equal(await recheckDueDomains(pool, liveConfig), 0);
   authenticated = true;
-  const verified = await request({ action: "recheck" });
+  await pool.query("UPDATE domains SET checked_at = now() - interval '12 seconds' WHERE id = $1", [id]);
+  assert.equal(await recheckDueDomains(pool, liveConfig), 1);
+  assert.deepEqual(brevoCalls, ["PUT", "GET", "PUT", "GET"]);
+  const verified = await liveApp.inject({ url: `/domains/${id}/status`, headers: { cookie: auth.cookie } });
   assert.equal(verified.json().state, "verified");
   const ready = await liveApp.inject({ url: `/domains/${id}`, headers: { cookie: auth.cookie } });
   assert.match(ready.body, /class="status-ready">Domain verified/);

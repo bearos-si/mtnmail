@@ -1,4 +1,4 @@
-import type { StalwartConfig } from "./config.js";
+import type { StalwartConfig, StalwartPasswordPolicy } from "./config.js";
 
 export class StalwartFailure extends Error {
   constructor(
@@ -67,6 +67,43 @@ export async function jmap(config: StalwartConfig, methodCalls: unknown[][], cap
 function assertSet(result: MethodResult | undefined, kind: string): void {
   const detail = failedSet(result);
   if (detail) throw new StalwartFailure(502, `${kind} was refused by the mail server: ${detail}`);
+}
+
+function assertPasswordSet(
+  result: MethodResult | undefined, kind: string, operation: "notCreated" | "notUpdated", id: string,
+): void {
+  const errors = result?.[operation] as Record<string, MethodResult | undefined> | undefined;
+  const error = errors?.[id];
+  if (error?.type === "invalidProperties" && Array.isArray(error.properties) && error.properties.includes("secret")
+    && typeof error.description === "string") {
+    if (/^Password is too weak\.(?:\s|$)/.test(error.description)) {
+      const feedback = error.description.replace("Use a longer keyboard pattern with more turns.", "Try a few unrelated words.");
+      throw new StalwartFailure(400, feedback);
+    }
+    const length = /^Password must be (at least|at most) (\d+) characters long\.$/.exec(error.description);
+    if (length) {
+      const feedback = length[1] === "at most"
+        ? "This password is too long. Try a shorter one. Emoji and some letters can take up extra space."
+        : `This password is too short. Use at least ${length[2]} characters.`;
+      throw new StalwartFailure(400, feedback);
+    }
+  }
+  assertSet(result, kind);
+}
+
+export async function readMailboxPasswordPolicy(config: StalwartConfig): Promise<StalwartPasswordPolicy> {
+  const { policy } = await jmap(config, [["x:Authentication/get", {
+    ids: ["singleton"],
+    properties: ["passwordMinLength", "passwordMinStrength"],
+  }, "policy"]]);
+  const settings = lists<MethodResult>(policy)[0];
+  const minBytes = settings?.passwordMinLength;
+  const strength = settings?.passwordMinStrength;
+  if (typeof minBytes !== "number" || !Number.isSafeInteger(minBytes) || minBytes < 0
+    || typeof strength !== "string" || !["zero", "one", "two", "three", "four"].includes(strength)) {
+    throw new StalwartFailure(502, "The mail server did not return its password policy.");
+  }
+  return { minBytes, requiresStrength: strength !== "zero" };
 }
 
 function createdId(result: MethodResult | undefined, clientId: string): string {
@@ -187,7 +224,7 @@ export async function ensureMailbox(config: StalwartConfig, address: string, pas
       description: senderName || address,
       credentials: { "0": { "@type": "Password", secret: password } },
     } } }, "u"]]);
-    assertSet(updated.u, "Mailbox");
+    assertPasswordSet(updated.u, "Mailbox", "notUpdated", id);
     return id;
   }
   const created = await jmap(config, [[
@@ -207,7 +244,7 @@ export async function ensureMailbox(config: StalwartConfig, address: string, pas
     },
     "c",
   ]]);
-  assertSet(created.c, "Mailbox");
+  assertPasswordSet(created.c, "Mailbox", "notCreated", "mailbox");
   return createdId(created.c, "mailbox");
 }
 
@@ -243,7 +280,7 @@ export async function setMailboxSecret(config: StalwartConfig, address: string, 
     { update: { [id]: { credentials: { "0": { "@type": "Password", secret: password } } } } },
     "u",
   ]]);
-  assertSet(result.u, "Password");
+  assertPasswordSet(result.u, "Password", "notUpdated", id);
 }
 
 export async function disableStalwartMailbox(config: StalwartConfig, accountId: string): Promise<void> {

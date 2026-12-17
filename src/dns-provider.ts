@@ -50,9 +50,17 @@ const PUBLIC_DNS = ["8.8.8.8", "1.1.1.1"];
 
 /** Resolvers on this host can be the cloud metadata server, which lags public DNS. */
 export function publicResolver(): Resolver {
-  const resolver = new Resolver();
+  const resolver = new Resolver({ timeout: 1800, tries: 1 });
   resolver.setServers(PUBLIC_DNS);
   return resolver;
+}
+
+export function publicVerificationResolvers(): Resolver[] {
+  return PUBLIC_DNS.map((server) => {
+    const resolver = new Resolver({ timeout: 1800, tries: 1 });
+    resolver.setServers([server]);
+    return resolver;
+  });
 }
 
 export async function lookupNameservers(domain: string): Promise<string[]> {

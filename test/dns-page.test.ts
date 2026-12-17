@@ -37,6 +37,9 @@ test("a Name.com domain offers manual setup and API credentials", () => {
   assert.match(page, /<progress id="dns-activity-progress"/);
   assert.doesNotMatch(page, /<summary>Provider login<\/summary>/);
   assert.match(page, /We’ll check your DNS and verify your domain for email/);
+  assert.match(page, /<summary>What we verify<\/summary>/);
+  assert.match(page, /<strong>Email sending authentication\.<\/strong>/);
+  assert.match(page, /Check verification now/);
   assert.doesNotMatch(page, /\bBrevo\b/);
   assert.match(page, /Get a Name\.com API credential/);
   assert.match(page, /https:\/\/docs\.name\.com\/guides\/getting-started/);

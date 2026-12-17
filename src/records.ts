@@ -34,11 +34,11 @@ export function dkimRecord(domain: string, publicKey: string): DnsRecord {
 
 export function dnsPlan(input: {
   domain: string;
-  platformDomain: string;
+  mxHost: string;
   dkimPublic: string;
   brevoRecords: DnsRecord[];
 }): DnsRecord[] {
-  const { domain, platformDomain, dkimPublic, brevoRecords } = input;
+  const { domain, mxHost, dkimPublic, brevoRecords } = input;
   return [
     { type: "TXT", host: domain, value: "v=spf1 include:spf.brevo.com -all", source: "mtnmail" },
     dkimRecord(domain, dkimPublic),
@@ -47,7 +47,7 @@ export function dnsPlan(input: {
       host: qualify(record.host, domain),
       source: "brevo" as const,
     })),
-    { type: "MX", host: domain, value: `10 mx.${platformDomain}`, source: "mtnmail" },
+    { type: "MX", host: domain, value: `10 ${mxHost}`, source: "mtnmail" },
   ];
 }
 

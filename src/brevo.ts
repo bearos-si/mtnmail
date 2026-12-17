@@ -58,10 +58,10 @@ export async function registerSenderDomain(apiKey: string, domain: string): Prom
 }
 
 export async function authenticateSenderDomain(apiKey: string, domain: string): Promise<BrevoDomainState> {
-  const existing = await apiRaw(apiKey, "GET", `/v3/senders/domains/${encodeURIComponent(domain)}`);
-  if (existing.status === 404) return registerSenderDomain(apiKey, domain);
-  if (existing.status !== 200) throw new BrevoFailure("Brevo could not verify the domain.");
-  await apiRaw(apiKey, "PUT", `/v3/senders/domains/${encodeURIComponent(domain)}/authenticate`);
+  const requested = await apiRaw(apiKey, "PUT", `/v3/senders/domains/${encodeURIComponent(domain)}/authenticate`);
+  if (requested.status === 404) return registerSenderDomain(apiKey, domain);
+  // A 400 can mean Brevo has yet to see the DNS records. Read its current flags.
+  if (requested.status !== 200 && requested.status !== 400) throw new BrevoFailure("Brevo could not verify the domain.");
   return readDomain(apiKey, domain, "");
 }
 
@@ -174,6 +174,7 @@ async function api(apiKey: string, method: "GET" | "POST" | "PUT", path: string,
 async function apiRaw(apiKey: string, method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: string): Promise<{ status: number; body: string }> {
   if (!path.startsWith("/v3/")) throw new BrevoFailure("Brevo could not be reached.");
   let response: Response;
+  let text: string;
   try {
     response = await fetch(new URL(path, API), {
       method,
@@ -186,10 +187,10 @@ async function apiRaw(apiKey: string, method: "GET" | "POST" | "PUT" | "DELETE",
       },
       body,
     });
+    text = await response.text();
   } catch {
     throw new BrevoFailure("Brevo could not be reached.");
   }
-  const text = await response.text();
   if (response.status === 401 || response.status === 403) throw new BrevoFailure("Brevo rejected the API key.");
   if (response.status >= 500) throw new BrevoFailure("Brevo could not be reached.");
   return { status: response.status, body: text.slice(0, 200_000) };

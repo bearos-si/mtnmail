@@ -45,7 +45,6 @@ export function startMaintenance(db: pg.Pool, config: Config): NodeJS.Timeout {
         await retryDomainRemovals(db, config);
         await cleanupBrevoRegistrations(db, config);
         await retryMailboxFreeze(db, config);
-        await recheckDueDomains(db, config);
         await reconcileStalwart(db, config);
       });
     } catch (error) {
@@ -56,4 +55,21 @@ export function startMaintenance(db: pg.Pool, config: Config): NodeJS.Timeout {
   };
   void tick();
   return setInterval(() => void tick(), 60_000);
+}
+
+export function startDomainVerification(db: pg.Pool, config: Config): NodeJS.Timeout {
+  let active = false;
+  const tick = async () => {
+    if (active) return;
+    active = true;
+    try {
+      await asSystem(() => recheckDueDomains(db, config));
+    } catch (error) {
+      console.error("domain verification failed", error instanceof Error ? error.message : "error");
+    } finally {
+      active = false;
+    }
+  };
+  void tick();
+  return setInterval(() => void tick(), 5000);
 }

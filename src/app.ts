@@ -236,6 +236,7 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     try {
       if (body.action === "dev-publish") await svc.markDevDns(db, session.adminId!, params.id, svc.canSimulateDns(config));
       if (body.action === "dev-publish" || body.action === "recheck") {
+        if (dnsUpdates.has(params.id)) throw new AppError(409, "DNS updates are still in progress. We’ll verify after they finish.");
         const domain = await svc.recheckDomain(db, session.adminId!, params.id, config);
         if (wantsJson(request)) return domainVerificationStatus(domain);
         if (domain.state !== "verified") return reply.redirect(`/domains/${params.id}?dns=1`);
@@ -499,6 +500,7 @@ async function renderDomain(
     name: domain.name,
     state: domain.state,
     dnsVerified: domain.dns_verified,
+    mailboxPasswordPolicy: config.stalwart?.passwordPolicy,
     billingEnabled: Boolean(config.stripe),
     apiSelected: Boolean(domain.dns_api_published_at),
     billingTestMode: config.stripe?.mode !== "live",

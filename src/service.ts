@@ -1,4 +1,5 @@
 import { statfs } from "node:fs/promises";
+import type { Resolver } from "node:dns/promises";
 import type pg from "pg";
 import {
   MAILBOX_QUOTA_BYTES,
@@ -12,7 +13,7 @@ import { BillingError, changeSeatQuantity, deleteStripeAccount } from "./billing
 import { createIdentityClient, IdentityError } from "./identity.js";
 import { dkimKeypair, hashPassword, openSecret, randomToken, sealSecret, sha256, verifyPassword } from "./crypto.js";
 import { asSystem, scoped, type Db } from "./db.js";
-import { detectDnsProvider, lookupNameservers, providerLabel, publicResolver, publishDnsRecords, type DnsCredential, type DnsUpdateProgress } from "./dns-provider.js";
+import { detectDnsProvider, lookupNameservers, providerLabel, publicResolver, publicVerificationResolvers, publishDnsRecords, type DnsCredential, type DnsUpdateProgress } from "./dns-provider.js";
 import { dnsPlan, fakeBrevoRecords, mergeSpf, normalizeDomain, normalizeEmail, normalizeLocalPart, type DnsRecord } from "./records.js";
 import { authenticateSenderDomain, BrevoFailure, deleteSenderDomain, registerSenderDomain } from "./brevo.js";
 import { destroyDomain, destroyMailbox, disableStalwartMailbox, ensureDomain, ensureMailbox, listDomainNames, replaceDefaultSenderName, setMailboxSecret, StalwartFailure, verifyMailboxPassword } from "./stalwart.js";
@@ -42,6 +43,7 @@ export type DomainRow = {
   dev_dns_ok: boolean;
   ownership_verified_at: Date | null;
   dkim_public: string;
+  mx_host: string | null;
   brevo_records: DnsRecord[];
   dns_observed: string;
   dns_verified: boolean;
@@ -248,9 +250,9 @@ export async function createDomain(db: pg.Pool, adminId: string, rawName: string
     );
     if (taken.rowCount) throw new AppError(400, "This domain is already registered.");
     const inserted = await client.query<DomainRow>(
-      `INSERT INTO domains (admin_id, name, state, dkim_public, dkim_private_pem)
-       VALUES ($1, $2, 'verifying', $3, $4)
-       RETURNING id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at`,
+      `INSERT INTO domains (admin_id, name, state, dkim_public, dkim_private_pem, mx_host)
+       VALUES ($1, $2, 'verifying', $3, $4, (SELECT 'mx.' || platform_domain FROM platform_settings WHERE id = 1))
+       RETURNING id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at`,
       [adminId, name, keys.publicB64, sealSecret(config.dataKey, keys.privatePem)],
     );
     domain = inserted.rows[0]!;
@@ -272,7 +274,7 @@ export async function createDomain(db: pg.Pool, adminId: string, rawName: string
 
 export async function listDomains(db: Db, adminId: string): Promise<DomainRow[]> {
   const result = await db.query<DomainRow>(
-    `SELECT id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at
+    `SELECT id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at
      FROM domains WHERE admin_id = $1 AND state <> 'removed' ORDER BY created_at`,
     [adminId],
   );
@@ -281,7 +283,7 @@ export async function listDomains(db: Db, adminId: string): Promise<DomainRow[]>
 
 export async function getDomain(db: Db, adminId: string, domainId: string): Promise<DomainRow> {
   const result = await db.query<DomainRow>(
-    `SELECT id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at
+    `SELECT id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at
      FROM domains WHERE id = $1 AND admin_id = $2 AND state <> 'removed'`,
     [domainId, adminId],
   );
@@ -337,15 +339,20 @@ async function prepareDomainRecords(db: pg.Pool, domain: DomainRow, config: Conf
   return getDomain(db, domain.admin_id, domain.id);
 }
 
-export async function recordsFor(db: Db, domain: DomainRow): Promise<DnsRecord[]> {
+async function requiredDnsRecords(db: Db, domain: DomainRow): Promise<DnsRecord[]> {
   if (!domain.brevo_records.length) return [];
-  const current = await settings(db);
-  const plan = dnsPlan({
+  const mxHost = domain.mx_host ?? `mx.${(await settings(db)).platform_domain}`;
+  return dnsPlan({
     domain: domain.name,
-    platformDomain: current.platform_domain,
+    mxHost,
     dkimPublic: domain.dkim_public,
-    brevoRecords: domain.brevo_records ?? [],
+    brevoRecords: domain.brevo_records,
   });
+}
+
+export async function recordsFor(db: Db, domain: DomainRow): Promise<DnsRecord[]> {
+  const plan = await requiredDnsRecords(db, domain);
+  if (!plan.length) return plan;
   try {
     const dns = publicResolver();
     const txt = (await dns.resolveTxt(domain.name)).map((parts) => parts.join(""));
@@ -374,7 +381,7 @@ export async function connectDomainDns(
     throw new AppError(400, `These nameservers belong to ${providerLabel(detected)}.`);
   }
   if (domain.state === "removing") throw new AppError(409, "This domain is being removed.");
-  const records = await recordsFor(db, domain);
+  const records = await requiredDnsRecords(db, domain);
   if (!records.length) throw new AppError(503, "We’re still preparing your DNS records. Try again in a moment.");
   try {
     await publishDnsRecords({
@@ -438,7 +445,7 @@ export async function recheckDomain(
 async function verifyPublishedDomain(db: Db, domain: DomainRow, config: Config, onDnsVerified?: () => void): Promise<DomainRow> {
   const simulated = canSimulateDns(config) && domain.dev_dns_ok;
   const result = simulated ? { ok: true, observed: "Development switch: DNS treated as published." }
-    : await lookupPublished(domain, await recordsFor(db, domain));
+    : await lookupPublished(domain, await requiredDnsRecords(db, domain));
   if (!result.ok) {
     await db.query(
       `UPDATE domains SET dns_verified = false, dns_observed = $2, state = 'verifying',
@@ -463,7 +470,7 @@ async function verifyPublishedDomain(db: Db, domain: DomainRow, config: Config, 
     }
   }
   const updated = await db.query(
-    `UPDATE domains SET dns_verified = true, dns_observed = 'DNS records verified. Finishing domain verification…', checked_at = now()
+    `UPDATE domains SET dns_verified = true, dns_observed = 'DNS records verified. Checking email sending authentication…', checked_at = now()
      WHERE id = $1 AND state IN ('verifying', 'verified')`,
     [domain.id],
   );
@@ -482,7 +489,7 @@ async function verifyPublishedDomain(db: Db, domain: DomainRow, config: Config, 
     } catch (error) {
       if (!(error instanceof BrevoFailure)) throw error;
       await db.query(
-        `UPDATE domains SET dns_observed = 'DNS records verified. Domain verification is temporarily unavailable. We’ll retry automatically.'
+        `UPDATE domains SET dns_observed = 'DNS records verified. The sending authentication service is temporarily unavailable. We’ll retry automatically.', checked_at = now()
          WHERE id = $1 AND state IN ('verifying', 'verified')`,
         [domain.id],
       );
@@ -491,7 +498,7 @@ async function verifyPublishedDomain(db: Db, domain: DomainRow, config: Config, 
   }
   const state = authenticated && verified ? "verified" : "verifying";
   const observed = state === "verified" ? "Your DNS records and email setup passed verification."
-    : "DNS records verified. Waiting for domain verification to finish.";
+    : "DNS records verified. Waiting for confirmation that your domain can send email.";
   await db.query(
     `UPDATE domains
      SET dns_observed = $2, brevo_authenticated = $3, brevo_verified = $4, state = $5, brevo_records = $6::jsonb, checked_at = now()
@@ -503,7 +510,16 @@ async function verifyPublishedDomain(db: Db, domain: DomainRow, config: Config, 
 }
 
 async function lookupPublished(domain: DomainRow, plan: DnsRecord[]): Promise<{ ok: boolean; observed: string }> {
-  const dns = publicResolver();
+  const checks = publicVerificationResolvers().map((dns) => missingDnsRecords(dns, domain, plan));
+  const first = await Promise.race(checks);
+  const missing = first.length === 0 ? first : (await Promise.all(checks))
+    .reduce((best, current) => current.length < best.length ? current : best, first);
+  return missing.length
+    ? { ok: false, observed: `Still waiting for ${missing.join(", ")} to match. Check the values at your DNS provider.` }
+    : { ok: true, observed: "All required DNS records are published." };
+}
+
+async function missingDnsRecords(dns: Resolver, domain: DomainRow, plan: DnsRecord[]): Promise<string[]> {
   const hostName = (value: string) => value.toLowerCase().replace(/\.$/, "");
   const txtByHost = new Map<string, Promise<string[]>>();
   const checks = await Promise.all(plan.map(async (record) => {
@@ -535,10 +551,7 @@ async function lookupPublished(domain: DomainRow, plan: DnsRecord[]): Promise<{ 
     const normalize = (value: string) => record.host.includes("._domainkey.") ? value.replace(/\s/g, "") : value.trim();
     return values.some((value) => normalize(value) === normalize(record.value)) ? "" : label;
   }));
-  const missing = checks.filter(Boolean);
-  return missing.length
-    ? { ok: false, observed: `Still waiting for ${missing.join(", ")} to match. Check the values at your DNS provider.` }
-    : { ok: true, observed: "All required DNS records are published." };
+  return checks.filter(Boolean);
 }
 
 export type MailboxView = {
@@ -1314,19 +1327,29 @@ export async function dashboard(db: Db): Promise<{
 }
 
 export async function recheckDueDomains(db: pg.Pool, config: Config): Promise<number> {
+  // Wait for publication or the first manual check before querying a prepared domain.
+  // Otherwise the worker can fill public DNS caches with missing records before setup.
   const due = await db.query<{ id: string; admin_id: string }>(
     `SELECT id, admin_id FROM domains
-     WHERE state = 'verifying'
-        OR (state = 'verified' AND (checked_at IS NULL OR checked_at < now() - interval '1 day'))
+     WHERE state IN ('verifying', 'verified')
+       AND (state = 'verified' OR checked_at IS NOT NULL OR dns_api_published_at IS NOT NULL OR brevo_records = '[]'::jsonb)
+       AND (checked_at IS NULL OR checked_at <= now() - CASE
+         WHEN state = 'verified' THEN interval '1 day'
+         WHEN dns_api_published_at > now() - interval '2 minutes' THEN interval '10 seconds'
+         ELSE interval '1 minute'
+       END)
      ORDER BY checked_at NULLS FIRST
      LIMIT 20`,
   );
-  for (const domain of due.rows) {
-    try {
-      await recheckDomain(db, domain.admin_id, domain.id, config);
-    } catch (error) {
-      console.error("domain recheck failed", error instanceof Error ? error.message : "error");
-    }
+  const concurrency = 4;
+  for (let offset = 0; offset < due.rows.length; offset += concurrency) {
+    await Promise.all(due.rows.slice(offset, offset + concurrency).map(async (domain) => {
+      try {
+        await recheckDomain(db, domain.admin_id, domain.id, config);
+      } catch (error) {
+        console.error("domain recheck failed", error instanceof Error ? error.message : "error");
+      }
+    }));
   }
   return due.rows.length;
 }
