@@ -16,10 +16,11 @@ export function publicCookie(origin: string) {
 
 export async function throttleLogin(db: Db, ip: string, identifier: string, route: string): Promise<boolean> {
   const value = identifier.trim().toLowerCase().slice(0, 254);
-  const target = route === "/mail/login" ? "mail" : route === "superadmin" ? "operator" : "account";
+  const target = route === "/mail/login" ? "mail" : route === "superadmin" ? "operator" : route === "promo" ? "promo" : "account";
+  const ipBucket = sha256(route === "promo" ? `promo:ip:${ip}` : `ip:${ip}`);
   const buckets = value
-    ? [sha256(`ip:${ip}`), sha256(`principal:${target}:${value}`)]
-    : [sha256(`ip:${ip}`)];
+    ? [ipBucket, sha256(`principal:${target}:${value}`)]
+    : [ipBucket];
   const result = await db.query<{ bucket: string; attempts: number }>(
     `INSERT INTO login_limits (bucket, window_at, attempts)
      SELECT bucket, date_trunc('minute', NOW()), 1 FROM unnest($1::text[]) bucket ORDER BY bucket

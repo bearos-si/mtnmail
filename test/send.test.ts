@@ -156,7 +156,7 @@ test("mail between hosted addresses lands in the inbox and removal stops sign-in
   assert.equal(blocked.statusCode, 401);
 });
 
-test("an API key can send through MCP and the superadmin can suspend the account", async () => {
+test("the agent guide connects a mailbox key and MCP honors account suspension", async () => {
   const signup = await app.inject({
     method: "POST",
     url: "/register",
@@ -173,6 +173,29 @@ test("an API key can send through MCP and the superadmin can suspend the account
   const mailboxId = mailbox.json().id as string;
   const key = await app.inject({ method: "POST", url: `/mailboxes/${mailboxId}/api-keys`, headers, payload: {} });
   const secret = key.json().secret as string;
+
+  const [guide, markdown] = await Promise.all([
+    app.inject({ url: "/agents" }), app.inject({ url: "/agents.md" }),
+  ]);
+  assert.equal(guide.statusCode, 200);
+  assert.match(guide.headers["content-type"] ?? "", /^text\/html/);
+  assert.match(guide.body, /<h1>Connect MTNMail to an AI agent<\/h1>/);
+  assert.match(guide.body, /href="\/agents\.md"/);
+  assert.equal(markdown.statusCode, 200);
+  assert.match(markdown.headers["content-type"] ?? "", /^text\/markdown/);
+  assert.ok(markdown.body.includes(`${config.publicOrigin}/mcp`));
+  assert.ok(!guide.body.includes(secret) && !markdown.body.includes(secret));
+
+  const requests = [...markdown.body.matchAll(/^mtnmail_rpc '(.+)'$/gm)].map((line) => JSON.parse(line[1]!));
+  assert.equal(requests.length, 4);
+  let connection;
+  for (const payload of requests) {
+    const response = await app.inject({ method: "POST", url: "/mcp", headers: { authorization: `Bearer ${secret}` }, payload });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.json().error, undefined, response.body);
+    connection = response.json();
+  }
+  assert.equal(JSON.parse(connection.result.content[0].text).address, "kai@kai.example");
 
   const sent = await app.inject({
     method: "POST",

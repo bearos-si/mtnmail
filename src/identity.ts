@@ -159,9 +159,6 @@ export function createIdentityClient(config: IdentityConfig, transport: typeof f
         returnIdpCredential: false,
       }));
     },
-    async sendVerification(idToken: string, origin: string): Promise<void> {
-      await call("sendOobCode", { requestType: "VERIFY_EMAIL", idToken, continueUrl: `${origin}/users` });
-    },
     async resetPassword(email: string, origin: string): Promise<void> {
       try {
         await call("sendOobCode", { requestType: "PASSWORD_RESET", email, continueUrl: `${origin}/users` });

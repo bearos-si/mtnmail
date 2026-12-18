@@ -71,6 +71,19 @@ export async function deleteSenderDomain(apiKey: string, domain: string): Promis
   throw new BrevoFailure("Brevo did not remove the domain.");
 }
 
+export async function sendTransactionalEmail(apiKey: string, input: {
+  from: string; to: string; subject: string; text: string; html: string;
+}): Promise<void> {
+  const response = await apiRaw(apiKey, "POST", "/v3/smtp/email", JSON.stringify({
+    sender: { email: input.from, name: "MTNMail" },
+    to: [{ email: input.to }],
+    subject: input.subject,
+    textContent: input.text,
+    htmlContent: input.html,
+  }));
+  if (response.status !== 201) throw new BrevoFailure("The verification email could not be sent.");
+}
+
 export async function relayToBrevo(
   brevo: BrevoConfig,
   input: { from: string; recipients: string[]; raw: string },

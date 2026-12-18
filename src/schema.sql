@@ -70,6 +70,24 @@ ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS native_disabled_at timestamptz;
 ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS sender_name text;
 ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS native_sender_name_synced boolean NOT NULL DEFAULT false;
 
+CREATE TABLE IF NOT EXISTS promo_codes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  code text NOT NULL UNIQUE CHECK (code ~ '^[A-Z0-9_-]{1,64}$'),
+  starts_on date NOT NULL,
+  ends_on date NOT NULL CHECK (ends_on >= starts_on)
+);
+ALTER TABLE promo_codes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE promo_codes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS mtnmail_promo_management ON promo_codes;
+CREATE POLICY mtnmail_promo_management ON promo_codes
+  USING (current_setting('mtnmail.system', true) = '1')
+  WITH CHECK (current_setting('mtnmail.system', true) = '1');
+DROP POLICY IF EXISTS mtnmail_promo_redemption ON promo_codes;
+CREATE POLICY mtnmail_promo_redemption ON promo_codes FOR SELECT
+  USING (NULLIF(current_setting('mtnmail.admin_id', true), '') IS NOT NULL
+    AND code = current_setting('mtnmail.promo_code', true));
+ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS promo_code_id uuid REFERENCES promo_codes (id);
+
 CREATE UNIQUE INDEX IF NOT EXISTS mailboxes_address_live ON mailboxes (address) WHERE status <> 'deleted';
 CREATE INDEX IF NOT EXISTS mailboxes_domain ON mailboxes (domain_id);
 
@@ -101,6 +119,22 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at timestamptz NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS mailbox_promo_grants (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_hash text NOT NULL REFERENCES sessions (token_hash) ON DELETE CASCADE,
+  admin_id uuid NOT NULL REFERENCES admins (id) ON DELETE CASCADE,
+  domain_id uuid NOT NULL REFERENCES domains (id) ON DELETE CASCADE,
+  code text NOT NULL REFERENCES promo_codes (code),
+  expires_at timestamptz NOT NULL,
+  UNIQUE (session_hash, domain_id)
+);
+ALTER TABLE mailbox_promo_grants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mailbox_promo_grants FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS mtnmail_mailbox_promo_scope ON mailbox_promo_grants;
+CREATE POLICY mtnmail_mailbox_promo_scope ON mailbox_promo_grants
+  USING (current_setting('mtnmail.system', true) = '1' OR admin_id::text = current_setting('mtnmail.admin_id', true))
+  WITH CHECK (current_setting('mtnmail.system', true) = '1' OR admin_id::text = current_setting('mtnmail.admin_id', true));
 
 CREATE TABLE IF NOT EXISTS login_limits (
   bucket text NOT NULL,
@@ -216,9 +250,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS admins_identity ON admins (identity_subject) W
 ALTER TABLE domains ADD COLUMN IF NOT EXISTS checked_at timestamptz;
 ALTER TABLE domains ADD COLUMN IF NOT EXISTS dns_verified boolean NOT NULL DEFAULT false;
 ALTER TABLE domains ADD COLUMN IF NOT EXISTS dns_api_published_at timestamptz;
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS dns_record_checks jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_customer_id text;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_subscription_id text;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_mode text NOT NULL DEFAULT 'test' CHECK (stripe_mode IN ('test', 'live'));
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'subscriptions'::regclass AND conname = 'subscriptions_pkey' AND array_length(conkey, 1) = 1) THEN
+    ALTER TABLE subscriptions DROP CONSTRAINT subscriptions_pkey, ADD PRIMARY KEY (admin_id, stripe_mode);
+  END IF;
+END $$;
+ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS stripe_mode text CHECK (stripe_mode IN ('test', 'live'));
+UPDATE mailboxes m SET stripe_mode = s.stripe_mode
+FROM subscriptions s
+WHERE m.admin_id = s.admin_id AND m.promo_code_id IS NULL AND m.stripe_mode IS NULL
+  AND NOT EXISTS (SELECT 1 FROM subscriptions other WHERE other.admin_id = s.admin_id AND other.stripe_mode <> s.stripe_mode);
+ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS stripe_mode text CHECK (stripe_mode IN ('test', 'live'));
 CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_stripe_id ON subscriptions (stripe_subscription_id) WHERE stripe_subscription_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS stripe_events (
   id text PRIMARY KEY,
@@ -231,6 +277,12 @@ CREATE TABLE IF NOT EXISTS stripe_checkout_attempts (
   expires_at timestamptz NOT NULL
 );
 ALTER TABLE stripe_checkout_attempts ADD COLUMN IF NOT EXISTS stripe_mode text NOT NULL DEFAULT 'test' CHECK (stripe_mode IN ('test', 'live'));
+ALTER TABLE stripe_checkout_attempts ADD COLUMN IF NOT EXISTS branded_checkout boolean NOT NULL DEFAULT false;
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'stripe_checkout_attempts'::regclass AND conname = 'stripe_checkout_attempts_pkey' AND array_length(conkey, 1) = 1) THEN
+    ALTER TABLE stripe_checkout_attempts DROP CONSTRAINT stripe_checkout_attempts_pkey, ADD PRIMARY KEY (admin_id, stripe_mode);
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS account_deletions (
   admin_id uuid PRIMARY KEY REFERENCES admins (id) ON DELETE CASCADE,
   reason text NOT NULL,

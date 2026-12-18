@@ -1,5 +1,5 @@
 import { verifyBrevoRelay } from "./brevo.js";
-import { signupStripeMode, type Config } from "./config.js";
+import { stripeWebhookPath, type Config, type StripeConfig } from "./config.js";
 import { jmap } from "./stalwart.js";
 
 const stripeEvents = [
@@ -7,10 +7,9 @@ const stripeEvents = [
   "customer.subscription.deleted", "invoice.paid", "invoice.payment_failed",
 ];
 
-async function stripeReady(config: Config): Promise<boolean> {
-  const stripe = config.stripe;
-  const mode = signupStripeMode(config);
-  if (stripe?.mode !== mode) return false;
+export async function stripeReady(config: Config, stripe: StripeConfig | null): Promise<boolean> {
+  if (!stripe) return false;
+  const mode = stripe.mode ?? "test";
   const live = mode === "live";
   const request = async (path: string) => {
     const response = await fetch("https://api.stripe.com" + path, {
@@ -24,7 +23,7 @@ async function stripeReady(config: Config): Promise<boolean> {
   ]);
   const target = Array.isArray(hooks?.data)
     ? hooks.data.find((item: { url: string; status: string; livemode: boolean }) =>
-      item.url === config.publicOrigin + "/webhooks/stripe" && item.status === "enabled" && item.livemode === live)
+      item.url === config.publicOrigin + stripeWebhookPath(config, mode) && item.status === "enabled" && item.livemode === live)
     : null;
   return price?.livemode === live && price.active === true && price.currency === "usd" && price.unit_amount === 100
     && price.recurring?.interval === "month" && price.recurring?.interval_count === 1
@@ -43,9 +42,9 @@ async function relayReady(config: Config): Promise<boolean> {
     ));
 }
 
-export async function launchProviders(config: Config): Promise<{ stripe: boolean; stalwart: boolean; brevo: boolean }> {
+export async function launchProviders(config: Config, profile: StripeConfig | null = config.stripe): Promise<{ stripe: boolean; stalwart: boolean; brevo: boolean }> {
   const [stripe, stalwart, brevo] = await Promise.allSettled([
-    stripeReady(config),
+    stripeReady(config, profile),
     relayReady(config),
     config.brevo ? verifyBrevoRelay(config.brevo) : false,
   ]);

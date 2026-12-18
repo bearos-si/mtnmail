@@ -2,6 +2,8 @@
 
 Hosted mail and calendar for people who own a domain. Domain admins manage setup and billing at `/users`. Mailbox users open webmail at `/mtnmail/`. Agents use mailbox-scoped keys at `/mcp`.
 
+Share the [AI agent setup guide](docs/agent-setup.md) to connect an agent to a mailbox.
+
 See [SPEC.md](SPEC.md) for the product design and [deployment and launch checks](deploy/launch.md) for the running system.
 
 ## Run locally
@@ -22,7 +24,7 @@ Local development uses fake Brevo and PostgreSQL-backed mail. In production, Sta
 ## Domain setup
 
 1. Add your domain. MTNMail identifies your DNS provider and prepares the full checklist, including MX.
-2. Choose **Manual** to copy the records and verify them, or **API credential** to publish and verify in one action. API setup supports Name.com, Hostinger, and GoDaddy.
+2. Choose **Manual** to copy the records and verify them, or **API credential** to publish and verify in one action. API setup supports Name.com, Hostinger, GoDaddy, and Dynadot.
 3. Once the DNS records match and Brevo confirms the domain, start billing and create your mailboxes. Add a sender name for each mailbox if you want recipients to see a name.
 4. Open webmail with the full mailbox address and password.
 

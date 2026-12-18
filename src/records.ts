@@ -1,3 +1,5 @@
+import { dkimAlgorithm } from "./crypto.js";
+
 export type DnsRecord = {
   type: "MX" | "TXT" | "CNAME";
   host: string;
@@ -29,7 +31,7 @@ export function mergeSpf(existing: string): string {
 }
 
 export function dkimRecord(domain: string, publicKey: string): DnsRecord {
-  return { type: "TXT", host: `mtnmail._domainkey.${domain}`, value: `v=DKIM1; k=rsa; p=${publicKey}`, source: "mtnmail" };
+  return { type: "TXT", host: `mtnmail._domainkey.${domain}`, value: `v=DKIM1; k=${dkimAlgorithm(publicKey)}; p=${publicKey}`, source: "mtnmail" };
 }
 
 export function dnsPlan(input: {

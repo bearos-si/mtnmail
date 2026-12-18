@@ -114,6 +114,25 @@ export const providerGuides: Record<DnsProviderName, ProviderGuide> = {
       },
     ],
   },
+  dynadot: {
+    provider: "dynadot",
+    label: "Dynadot",
+    signInUrl: "https://www.dynadot.com/account/domain/setting/api.html",
+    signInLabel: "Open Dynadot API settings",
+    docUrl: "https://www.dynadot.com/help/question/find-API-settings",
+    docLabel: "Dynadot API key guide",
+    dnsUrl: "https://www.dynadot.com/account/domain/name/list.html",
+    dnsSteps: "Open Manage Domains, select the domain, choose DNS Settings, then select Dynadot DNS.",
+    steps: [
+      "Enable Dynadot DNS for the domain in Manage Domains.",
+      "Open Tools, then API, and unlock your account to view the production key and secret key.",
+      "If your API settings restrict IP addresses, add the IP address of the MTNMail server.",
+    ],
+    passwordNote: "Copy the Production Key and Secret Key from Dynadot’s API settings.",
+    schemes: [{ action: "dns-api", title: "Dynadot production credentials", fields: [
+      token("Production API key"), { name: "secret", label: "API secret key", secret: true },
+    ] }],
+  },
 };
 
 export function providerGuide(provider: DnsProviderName): ProviderGuide {

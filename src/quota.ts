@@ -39,6 +39,7 @@ type MailboxRow = {
   status: string;
   admin_status: string;
   domain_state: string;
+  promo_applied: boolean;
   sub_status: string | null;
   stripe_mode: string | null;
   past_due_since: Date | null;
@@ -50,12 +51,12 @@ const UTC_DAY = `(date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
 async function loadMailbox(db: Db, address: string): Promise<MailboxRow> {
   const found = await db.query<MailboxRow>(
     `SELECT m.id, m.admin_id, m.address, m.status,
-            a.status AS admin_status, d.state AS domain_state,
+            a.status AS admin_status, d.state AS domain_state, m.promo_code_id IS NOT NULL AS promo_applied,
             s.status AS sub_status, s.stripe_mode, s.past_due_since, s.trial_ends_at
      FROM mailboxes m
      JOIN admins a ON a.id = m.admin_id
      JOIN domains d ON d.id = m.domain_id
-     LEFT JOIN subscriptions s ON s.admin_id = m.admin_id
+     LEFT JOIN subscriptions s ON s.admin_id = m.admin_id AND s.stripe_mode = COALESCE(m.stripe_mode, 'test')
      WHERE m.address = $1 AND m.status = 'active'`,
     [address],
   );
@@ -65,19 +66,21 @@ async function loadMailbox(db: Db, address: string): Promise<MailboxRow> {
 }
 
 function assertMaySend(row: MailboxRow, circuitOpen: boolean, stripeMode?: "test" | "live"): void {
-  if (stripeMode && row.stripe_mode !== stripeMode) throw new Refusal("This mailbox does not have a subscription for the current billing mode.", "permanent");
   if (row.domain_state !== "verified") throw new Refusal("The domain is not verified.", "permanent");
   if (row.admin_status === "suspended" || row.admin_status === "held" || row.admin_status === "disabled") {
     throw new Refusal("Outbound mail is paused for this account.", "permanent");
   }
-  if (row.sub_status !== "trialing" && row.sub_status !== "active" && row.sub_status !== "past_due") {
-    throw new Refusal("This mailbox does not have an active subscription.", "permanent");
-  }
-  if (row.sub_status === "trialing" && row.trial_ends_at && row.trial_ends_at.getTime() < Date.now()) {
-    throw new Refusal("The trial has ended.", "permanent");
-  }
-  if (row.sub_status === "past_due" && (!row.past_due_since || Date.now() - row.past_due_since.getTime() > 7 * 24 * 60 * 60 * 1000)) {
-    throw new Refusal("Outbound mail is paused until the subscription is paid.", "permanent");
+  if (!row.promo_applied) {
+    if (stripeMode === "live" && row.stripe_mode === "test") throw new Refusal("Sandbox mailboxes can send while sandbox billing is active.", "permanent");
+    if (row.sub_status !== "trialing" && row.sub_status !== "active" && row.sub_status !== "past_due") {
+      throw new Refusal("This mailbox does not have an active subscription.", "permanent");
+    }
+    if (row.sub_status === "trialing" && row.trial_ends_at && row.trial_ends_at.getTime() < Date.now()) {
+      throw new Refusal("The trial has ended.", "permanent");
+    }
+    if (row.sub_status === "past_due" && (!row.past_due_since || Date.now() - row.past_due_since.getTime() > 7 * 24 * 60 * 60 * 1000)) {
+      throw new Refusal("Outbound mail is paused until the subscription is paid.", "permanent");
+    }
   }
   if (circuitOpen) throw new Refusal("Outbound mail is paused for the whole service. It will be tried again.", "temporary");
 }
@@ -99,8 +102,8 @@ export async function reserve(db: pg.Pool, input: ReserveInput): Promise<Reserve
     const row = await loadMailbox(client, input.mailboxAddress);
     if (input.externalRecipients > 0) await client.query("SELECT pg_advisory_xact_lock(hashtext('mtnmail-external-quota'))");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`quota:${row.id}`]);
-    const settings = await client.query<{ circuit_open: boolean; brevo_daily_ceiling: number | null }>(
-      "SELECT circuit_open, brevo_daily_ceiling FROM platform_settings WHERE id = 1",
+    const settings = await client.query<{ circuit_open: boolean; brevo_daily_ceiling: number | null; stripe_mode: "test" | "live" | null }>(
+      "SELECT circuit_open, brevo_daily_ceiling, stripe_mode FROM platform_settings WHERE id = 1",
     );
     const existing = await client.query<{ state: "held" | "spent" | "released" | "uncertain" | "rejected"; channel: "external" | "internal"; mailbox_id: string }>(
       "SELECT state, channel, mailbox_id FROM usage_reservations WHERE queue_id = $1",
@@ -111,7 +114,7 @@ export async function reserve(db: pg.Pool, input: ReserveInput): Promise<Reserve
       await client.query("COMMIT");
       return { ok: true, channel: existing.rows[0].channel, alreadyReserved: true, previousState: existing.rows[0].state };
     }
-    assertMaySend(row, settings.rows[0]?.circuit_open ?? false, input.stripeMode);
+    assertMaySend(row, settings.rows[0]?.circuit_open ?? false, settings.rows[0]?.stripe_mode ?? input.stripeMode);
 
     const recipients = input.externalRecipients;
     if (!Number.isInteger(recipients) || recipients < 0) throw new Refusal("Recipients must be zero or more.", "permanent");

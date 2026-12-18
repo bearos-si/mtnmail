@@ -7,7 +7,7 @@ import { startGate } from "./gate.js";
 import { launchProviders } from "./launch.js";
 import { purgeExpiredMail } from "./mailstore.js";
 import { startDomainVerification, startMaintenance } from "./jobs.js";
-import { syncStalwartDomains } from "./service.js";
+import { activeStripe, syncStalwartDomains } from "./service.js";
 import { readMailboxPasswordPolicy } from "./stalwart.js";
 
 function agentToken(): string {
@@ -24,15 +24,16 @@ function agentToken(): string {
 }
 
 const config = loadConfig();
+const pool = createPool(config.databaseUrl);
+await migrate(pool, config);
 if (config.publicSignup && config.brevoMode === "live") {
-  const checks = await launchProviders(config);
+  const stripe = await activeStripe(pool, config).catch(() => null);
+  const checks = await launchProviders(config, stripe);
   if (Object.values(checks).some((result) => !result)) {
     config.publicSignup = false;
     console.error("Public signup paused because a provider check failed", checks);
   }
 }
-const pool = createPool(config.databaseUrl);
-await migrate(pool, config);
 const purged = await asSystem(() => purgeExpiredMail(pool));
 if (purged > 0) console.log(`Purged ${purged} messages from mailboxes past their 14-day deletion window`);
 if (config.stalwart) {

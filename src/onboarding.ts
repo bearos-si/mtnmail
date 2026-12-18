@@ -1,10 +1,34 @@
-type SetupStage = "account" | "domain" | "dns" | "billing" | "mailbox" | "complete";
+type SetupStage = "account" | "domain" | "dns" | "billing" | "mailbox";
+
+export const brandIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#215440"/><path d="M8 26V14.5l8 6.5 6-8 10 8.5V26a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2Z" fill="none" stroke="#f5f6e9" stroke-width="2" stroke-linejoin="round"/><path d="m8 26 8-5m16 5-10-7" fill="none" stroke="#a9c59b" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+
+export const formFeedback = `<div class="visually-hidden" id="form-status" role="status"></div><script>
+  document.addEventListener("submit", (event) => {
+    const button = event.submitter;
+    if (event.defaultPrevented || !button?.dataset.busy) return;
+    if (button.dataset.originalLabel) { event.preventDefault(); return; }
+    button.dataset.originalLabel = button.textContent;
+    button.textContent = button.dataset.busy;
+    button.setAttribute("aria-disabled", "true");
+    document.getElementById("form-status").textContent = button.dataset.busy;
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted) return;
+    document.querySelectorAll("[data-original-label]").forEach((button) => {
+      button.textContent = button.dataset.originalLabel;
+      delete button.dataset.originalLabel;
+      button.removeAttribute("aria-disabled");
+    });
+    document.getElementById("form-status").textContent = "";
+  });
+  document.querySelector("[data-focus-error]")?.focus();
+</script>`;
 
 export function setupProgress(current: SetupStage, billingEnabled: boolean): string {
   const stages = [
     ["account", "Account"], ["domain", "Domain"], ["dns", "DNS"], ["billing", "Billing"], ["mailbox", "Mailbox"],
   ].filter(([stage]) => stage !== "billing" || billingEnabled);
-  const currentIndex = current === "complete" ? stages.length : stages.findIndex(([stage]) => stage === current);
+  const currentIndex = stages.findIndex(([stage]) => stage === current);
   return `<ol class="setup-progress" aria-label="Setup progress">${stages.map(([stage, label], index) => {
     const done = index < currentIndex;
     const active = stage === current;
@@ -16,129 +40,136 @@ export function setupProgress(current: SetupStage, billingEnabled: boolean): str
 
 export function onboardingHeader(accountLabel: string, signOut = ""): string {
   return `<header class="portal-header"><div class="portal-nav">
-    <a class="portal-brand" href="/">MTNMail<span aria-hidden="true">.</span></a>
-    <nav aria-label="Main"><a href="/users">${accountLabel}</a><a href="/mtnmail/">Webmail</a>${signOut}</nav>
+    <a class="portal-brand" href="/"><img src="/brand.svg" width="34" height="34" alt="">MTNMail</a>
+    <nav aria-label="Main">${accountLabel ? `<a href="/users">${accountLabel}</a>` : ""}<a href="/mtnmail/">Webmail</a>${signOut}</nav>
   </div></header>`;
 }
 
 export const onboardingStyle = `
   .onboarding {
-    --ink: #1d1d1f; --muted: #636369; --blue: #0071e3; --blue-pressed: #0064cb;
-    --canvas: #f5f5f7; --surface: #fff; --border: #e5e5ea; --input-border: #d2d2d7;
-    --tint: #f0f6ff; --label: var(--ink); --secondary: var(--muted); --bg: var(--canvas);
-    --card: var(--surface); --line: var(--border); --fill: #eeeef1;
+    --ink: #1e3028; --muted: #52635a; --blue: #215440; --blue-pressed: #153d2e;
+    --canvas: #f5f5ef; --surface: #fff; --border: #dce2d8; --input-border: #aebbb0;
+    --tint: #eaf2e6; --label: var(--ink); --secondary: var(--muted); --bg: var(--canvas);
+    --card: var(--surface); --line: var(--border); --fill: #eef1eb;
+    --positive: #25563c; --warning: #805119;
+    --display: Georgia, "Times New Roman", serif;
     margin: 0; color: var(--ink); background: var(--canvas); color-scheme: light;
-    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font: 16px/1.55 system-ui, sans-serif;
   }
   .onboarding *, .onboarding *::before, .onboarding *::after { box-sizing: border-box; }
-  .onboarding a { color: #0066cc; text-underline-offset: .18em; }
+  .onboarding a { color: var(--blue); text-underline-offset: .2em; }
+  .onboarding :is(a, button, input, summary):focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
   .onboarding a:hover { text-decoration: underline; }
-  .onboarding :is(a, button, input, summary):focus-visible { outline: 2px solid #0066cc; outline-offset: 3px; }
-  .portal-header {
-    position: sticky; top: 0; z-index: 2; background: rgb(255 255 255 / 90%);
-    border-bottom: 1px solid var(--border); backdrop-filter: blur(20px);
-  }
+  .portal-header { border-bottom: 1px solid var(--border); }
   .portal-nav {
-    max-width: 1080px; min-height: 64px; margin: 0 auto; padding: 10px 24px;
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px;
+    max-width: 1200px; min-height: 74px; margin: 0 auto; padding: 10px clamp(16px, 4vw, 42px);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px;
   }
-  .onboarding a.portal-brand { color: var(--ink); font-size: 22px; font-weight: 700; letter-spacing: -.045em; text-decoration: none; }
-  .portal-brand span { color: var(--blue); }
-  .portal-nav nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0 20px; }
-  .portal-nav nav a, .onboarding .portal-nav nav button { color: var(--ink); font-size: 14px; font-weight: 500; }
-  .portal-nav nav a { display: inline-flex; align-items: center; min-height: 40px; text-decoration: none; }
+  .onboarding a.portal-brand {
+    display: inline-flex; align-items: center; gap: 10px; color: var(--ink);
+    font-size: 21px; font-weight: 730; letter-spacing: -.055em; text-decoration: none;
+  }
+  .portal-brand img { flex: none; }
+  .portal-nav nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0 clamp(12px, 2.5vw, 24px); }
+  .portal-nav nav a, .onboarding .portal-nav nav button { color: var(--ink); font-size: 14px; font-weight: 570; }
+  .portal-nav nav a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; }
   .portal-nav nav form { margin: 0; }
-  .onboarding .portal-nav nav button.quiet { min-height: 40px; margin: 0; padding: 0; background: transparent; border: 0; color: var(--ink); }
+  .onboarding .portal-nav nav button.quiet { min-height: 44px; margin: 0; padding: 0; background: transparent; border: 0; }
   .onboarding .portal-nav nav button:hover { text-decoration: underline; }
-  .onboarding .portal-main { width: min(100%, 1080px); margin: 0 auto; padding: 50px 24px 72px; }
-  .onboarding .portal-heading { margin: 0 0 26px; }
+  .onboarding .portal-main { width: min(100%, 1020px); margin: 0 auto; padding: clamp(28px, 6vw, 64px) clamp(16px, 4vw, 38px) 72px; }
+  .onboarding .portal-heading { margin: 0 0 23px; }
   .onboarding .portal-heading h1 {
-    margin: 0; font-size: clamp(36px, 5vw, 52px); line-height: 1.07; letter-spacing: -.045em;
-    font-weight: 650; overflow-wrap: anywhere;
+    margin: 0; font: 400 clamp(37px, 6vw, 60px)/1.04 var(--display); letter-spacing: -.052em; overflow-wrap: anywhere;
   }
-  .onboarding .portal-heading p { margin: 12px 0 0; color: var(--muted); max-width: 44ch; }
+  .onboarding .portal-heading p { margin: 10px 0 0; color: var(--muted); max-width: 54ch; overflow-wrap: anywhere; }
+  .onboarding .breadcrumb { display: inline-block; margin-bottom: 12px; font-size: 14px; }
   .onboarding .card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 24px;
-    box-shadow: none; margin: 0; padding: clamp(20px, 4vw, 34px); min-width: 0;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
+    box-shadow: none; margin: 0; padding: clamp(17px, 3.7vw, 30px); min-width: 0;
   }
-  .onboarding .card + .card { margin-top: 16px; }
-  .onboarding :is(.card, .setup-summary) h2 { margin: 0 0 10px; font-size: clamp(23px, 3vw, 29px); font-weight: 650; letter-spacing: -.035em; line-height: 1.18; }
+  .onboarding .card + .card { margin-top: 14px; }
+  .onboarding :is(.card, .setup-summary) h2 { margin: 0 0 10px; font-size: clamp(21px, 3vw, 24px); font-weight: 650; letter-spacing: -.035em; line-height: 1.18; }
   .onboarding .card > p { margin: 0 0 14px; }
   .onboarding .card > p:last-child { margin-bottom: 0; }
-  .onboarding .card > form { margin-top: 18px; }
+  .onboarding .card > form { margin-top: 16px; }
   .onboarding :is(.note, .meta, .hint) { color: var(--muted); font-size: 14px; font-weight: 400; }
-  .onboarding label { color: var(--ink); font-size: 14px; font-weight: 600; }
+  .onboarding label { color: var(--ink); font-size: 14px; font-weight: 625; }
   .onboarding input:is([type="email"], [type="text"], [type="password"]) {
-    display: block; width: 100%; min-height: 48px; height: auto; padding: .66rem .82rem;
-    border: 1px solid var(--input-border); border-radius: 12px; background: var(--surface);
+    display: block; width: 100%; min-height: 46px; height: auto; padding: .65rem .8rem;
+    border: 1px solid var(--input-border); border-radius: 9px; background: var(--surface);
     color: var(--ink); font: inherit; font-size: 16px; font-weight: 400; line-height: 1.4;
   }
   .onboarding input:focus { border-color: var(--blue); box-shadow: none; }
   .onboarding label > input { margin-top: 5px; }
+  .onboarding .password-control { position: relative; }
+  .onboarding .password-control input { padding-right: 48px; }
+  .onboarding .password-control .password-eye {
+    position: absolute; top: 50%; right: 3px; transform: translateY(-50%);
+    display: grid; place-items: center; width: 40px; height: 40px; min-height: 0;
+    padding: 0; border: 0; border-radius: 8px; color: var(--muted); background: transparent;
+  }
+  .onboarding .password-control .password-eye:hover { color: var(--blue); background: var(--tint); }
+  .password-eye svg { width: 17px; height: 17px; }
+  .password-eye[aria-pressed="false"] .eye-closed, .password-eye[aria-pressed="true"] .eye-open { display: none; }
+  .password-feedback { margin: 5px 0 0; }
+  .password-feedback:empty { display: none; }
+  .onboarding .password-feedback[data-invalid] { color: #852d22; }
   .onboarding :is(button, a.button, a.pill) {
     display: inline-flex; align-items: center; justify-content: center; min-height: 44px; height: auto;
-    padding: .62rem 1.05rem; border: 1px solid transparent; border-radius: 999px;
-    background: var(--blue); color: #fff; font: inherit; font-size: 15px; font-weight: 600;
+    padding: .62rem 1.05rem; border: 1px solid transparent; border-radius: 9px;
+    background: var(--blue); color: #fff; font: inherit; font-size: 15px; font-weight: 650;
     text-decoration: none; cursor: pointer;
   }
   .onboarding :is(button, a.button, a.pill):hover { background: var(--blue-pressed); text-decoration: none; }
-  .onboarding :is(button.secondary, button.quiet, a.pill.quiet) { background: #fff; color: #0066cc; border-color: var(--input-border); }
+  .onboarding :is(button.secondary, button.quiet, a.pill.quiet) { background: transparent; color: var(--blue); border-color: var(--input-border); }
   .onboarding :is(button.secondary, button.quiet, a.pill.quiet):hover { background: var(--tint); }
-  .onboarding button.danger { color: #9f3327; border-color: #f0ccc6; }
-  .onboarding button.danger:hover { background: #fff0ed; }
-  .onboarding .actions { display: flex; flex-wrap: wrap; align-items: center; margin-top: 18px; gap: 8px 12px; }
-  .onboarding :is(.error, .banner, .notice) { margin: 0 0 16px; padding: 12px 14px; border-radius: 12px; font-size: 14px; }
-  .onboarding .error { background: #fff0ed; color: #922b21; }
-  .onboarding :is(.banner, .notice) { background: var(--tint); color: #174576; }
+  .onboarding button.danger { color: #913c30; border-color: #dfbcb5; }
+  .onboarding button.danger:hover { background: #fbede8; }
+  .onboarding :is(button:disabled, [aria-disabled="true"]) { opacity: .65; cursor: wait; }
+  .onboarding .actions { display: flex; flex-wrap: wrap; align-items: center; margin-top: 18px; gap: 8px 14px; }
+  .onboarding :is(.error, .banner, .notice) { margin: 0 0 14px; padding: 12px 14px; border-radius: 9px; font-size: 14px; }
+  .onboarding .error { background: #fbede8; color: #852d22; border-left: 3px solid #aa4a3b; }
+  .onboarding :is(.banner, .notice) { background: var(--tint); color: var(--positive); }
   .onboarding [hidden] { display: none !important; }
   .setup-loading { display: flex; align-items: center; gap: 9px; }
   .setup-spinner {
-    flex: 0 0 16px; height: 16px; border: 2px solid #c6dbf6; border-top-color: var(--blue);
+    flex: 0 0 16px; height: 16px; border: 2px solid #c8d8ca; border-top-color: var(--blue);
     border-radius: 50%; animation: setup-spin .75s linear infinite;
   }
   @keyframes setup-spin { to { transform: rotate(1turn); } }
   @media (prefers-reduced-motion: reduce) { .setup-spinner { animation: none; } }
   .setup-progress {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 8px;
-    margin: 0 0 24px; padding: 0; list-style: none;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 3px clamp(9px, 3vw, 22px);
+    margin: 0 0 22px; padding: 0 0 13px; list-style: none; border-bottom: 1px solid var(--border);
   }
   .setup-progress li {
-    display: flex; align-items: center; gap: 9px; min-width: 0; padding: 9px 12px;
-    border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
-    color: var(--muted); font-size: 13px; font-weight: 550;
+    display: flex; align-items: center; gap: 6px; min-height: 22px; color: var(--muted); font-size: 13px;
   }
-  .setup-progress .current { background: var(--tint); border-color: #9cc2f1; color: #0055a8; }
+  .setup-progress .current { color: var(--blue); font-weight: 750; }
   .setup-marker {
-    display: grid; place-items: center; flex: 0 0 20px; height: 20px; border: 1px solid #a2a2aa;
-    border-radius: 50%; font-size: 12px; line-height: 1;
+    display: grid; place-items: center; width: 15px; height: 15px; border: 1px solid #a4b0a6;
+    border-radius: 50%; font-size: 10px; line-height: 1;
   }
-  .complete .setup-marker { background: var(--ink); border-color: var(--ink); color: #fff; }
-  .current .setup-marker { border: 5px solid #0066cc; background: #fff; }
+  .complete .setup-marker { color: var(--blue); background: var(--tint); border-color: var(--tint); }
+  .current .setup-marker { border: 4px solid var(--blue); }
   .visually-hidden {
     position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; clip-path: inset(50%);
   }
-  .setup-layout { display: grid; grid-template-columns: minmax(0, 2.05fr) minmax(0, 1fr); align-items: start; gap: 24px; }
+  .onboarding input.visually-hidden { width: 1px; height: 1px; min-height: 0; padding: 0; border: 0; }
+  .setup-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(185px, 242px); align-items: start; gap: clamp(18px, 4vw, 34px); }
   .setup-content { min-width: 0; }
-  .setup-summary { padding: 19px 4px 16px 8px; overflow-wrap: anywhere; }
-  .onboarding .setup-summary h2 { font-size: 21px; }
+  .setup-summary { padding: 5px 0 12px; overflow-wrap: anywhere; }
+  .onboarding .setup-summary h2 { font-size: 16px; letter-spacing: -.015em; }
   .setup-summary dl { margin: 0; }
-  .setup-summary dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding: 12px 0; border-bottom: 1px solid #dfe0e4; font-size: 14px; }
+  .setup-summary dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
   .setup-summary dt { color: var(--muted); }
-  .setup-summary dd { margin: 0; font-weight: 550; }
-  @media (max-width: 760px) {
-    .onboarding .portal-main { padding: 34px 20px 48px; }
-    .setup-layout { grid-template-columns: 1fr; gap: 12px; }
-    .setup-summary { padding-inline: 0; }
+  .setup-summary dd { margin: 0; font-weight: 600; }
+  @media (max-width: 700px) {
+    .setup-layout { grid-template-columns: 1fr; gap: 22px; }
   }
-  @media (max-width: 440px) {
-    .portal-nav { padding: 9px 20px; }
-    .portal-nav nav { gap: 0 12px; }
-    .setup-progress { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .setup-progress li { padding-inline: 8px; gap: 6px; }
-    .setup-marker { flex-basis: 16px; height: 16px; }
-    .current .setup-marker { border-width: 4px; }
-  }
-  @media (max-width: 360px) {
-    .setup-progress { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 410px) {
+    .setup-progress li { font-size: 12px; gap: 4px; }
+    .setup-marker { width: 12px; height: 12px; }
+    .current .setup-marker { border-width: 3px; }
   }
 `;

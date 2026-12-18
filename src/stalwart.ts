@@ -1,4 +1,5 @@
 import type { StalwartConfig, StalwartPasswordPolicy } from "./config.js";
+import type { DkimAlgorithm } from "./crypto.js";
 
 export class StalwartFailure extends Error {
   constructor(
@@ -119,7 +120,7 @@ async function domainId(config: StalwartConfig, name: string): Promise<string | 
   return Array.isArray(ids) && typeof ids[0] === "string" ? ids[0] : null;
 }
 
-export async function ensureDomain(config: StalwartConfig, name: string, dkimPrivatePem: string): Promise<string> {
+export async function ensureDomain(config: StalwartConfig, name: string, dkimPrivatePem: string, algorithm: DkimAlgorithm = "rsa"): Promise<string> {
   let id = await domainId(config, name);
   if (!id) {
     const created = await jmap(config, [[
@@ -140,7 +141,7 @@ export async function ensureDomain(config: StalwartConfig, name: string, dkimPri
     assertSet(created.c, "Domain");
     id = createdId(created.c, "domain");
   }
-  await ensureDkim(config, id, dkimPrivatePem);
+  await ensureDkim(config, id, dkimPrivatePem, algorithm);
 
   // Stalwart 0.16.16 can retain a cached domain miss after creation. Clear it
   // before MTNMail records this domain as provisioned, including on retries.
@@ -157,7 +158,7 @@ export async function ensureDomain(config: StalwartConfig, name: string, dkimPri
   return id;
 }
 
-async function ensureDkim(config: StalwartConfig, domain: string, privatePem: string): Promise<void> {
+async function ensureDkim(config: StalwartConfig, domain: string, privatePem: string, algorithm: DkimAlgorithm): Promise<void> {
   const listed = await jmap(config, [[
     "x:DkimSignature/get",
     { properties: ["id", "selector", "domainId"] },
@@ -170,7 +171,7 @@ async function ensureDkim(config: StalwartConfig, domain: string, privatePem: st
     {
       create: {
         dkim: {
-          "@type": "Dkim1RsaSha256",
+          "@type": algorithm === "ed25519" ? "Dkim1Ed25519Sha256" : "Dkim1RsaSha256",
           domainId: domain,
           selector: "mtnmail",
           stage: "active",

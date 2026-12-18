@@ -1,13 +1,16 @@
-import { randomToken } from "./crypto.js";
+import { openSecret, randomToken, sealSecret, sha256 } from "./crypto.js";
+import { createHmac } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type pg from "pg";
 import { acceptStripeEvent, applyStripeEvent, BillingError, hasActiveSubscription, readSubscription, startCheckout } from "./billing.js";
-import type { Config } from "./config.js";
+import type { Config, StripeConfig } from "./config.js";
 import { createIdentityClient, IdentityError } from "./identity.js";
 import { usageForMailbox } from "./quota.js";
-import { openSession, publicCookie, readSession } from "./sessions.js";
-import { usersPage, type AccountView } from "./site.js";
-import { AppError, authenticateAdmin, capacity, createApiKey, createDomain, createMailbox, deleteMailbox, getDomain, linkIdentityAdmin, listDomains, listMailboxes, publicDnsObservation, recordsFor, registerAdmin, removeDomain, requireOpenSignup, requirePasswordConfirmation, revokeApiKey, setApiAccess, setMailboxPassword, signupIsOpen } from "./service.js";
+import { openSession, publicCookie, readSession, throttleLogin } from "./sessions.js";
+import { usersPage, verificationPage, type AccountView } from "./site.js";
+import { escapeHtml } from "./pages.js";
+import { sendTransactionalEmail } from "./brevo.js";
+import { activeStripe, AppError, authenticateAdmin, capacity, createApiKey, createDomain, createMailbox, deleteMailbox, getDomain, linkIdentityAdmin, listDomains, listMailboxes, publicDnsObservation, recordsFor, registerAdmin, removeDomain, requireOpenSignup, requirePasswordConfirmation, revokeApiKey, setApiAccess, setMailboxPassword, signupIsOpen } from "./service.js";
 
 function asApp(error: unknown): never {
   if (error instanceof IdentityError || error instanceof BillingError) throw new AppError(error.status, error.message);
@@ -25,30 +28,60 @@ function field(body: unknown, key: string): string {
 }
 
 export async function registerProduct(app: FastifyInstance, db: pg.Pool, config: Config): Promise<void> {
+  const verificationKey = createHmac("sha256", config.dataKey).update("mtnmail/email-verification/v1").digest();
   await app.register(async (scoped) => {
     scoped.removeContentTypeParser("application/json");
     scoped.addContentTypeParser("application/json", { parseAs: "buffer" }, (_request, body, done) => done(null, body));
-    scoped.post("/webhooks/stripe", async (request, reply) => receiveStripe(db, config, request, reply));
-    scoped.post("/internal/stripe/webhook", async (request, reply) => receiveStripe(db, config, request, reply));
+    scoped.post("/webhooks/stripe", async (request, reply) => receiveStripe(db, config.stripe, request, reply));
+    scoped.post("/webhooks/stripe/sandbox", async (request, reply) => receiveStripe(db, config.stripeSandbox, request, reply));
+    scoped.post("/internal/stripe/webhook", async (request, reply) => receiveStripe(db, config.stripe, request, reply));
   });
 
-  const verificationReturn = new URL("/users?view=signin", config.publicOrigin).href;
+  const sendVerification = async (account: { id: string; email: string }) => {
+    if (config.brevoMode !== "live" || !config.brevo) return;
+    const result = await db.query<{ attempts: number; kind: string }>(
+      `INSERT INTO login_limits (bucket, window_at, attempts)
+       VALUES ($1, date_trunc('minute', now()), 1), ($2, date_trunc('hour', now()), 1)
+       ON CONFLICT (bucket, window_at) DO UPDATE SET attempts = login_limits.attempts + 1
+       RETURNING attempts, CASE WHEN bucket = $1 THEN 'minute' ELSE 'hour' END AS kind`,
+      [sha256(`email-verification:minute:${account.id}`), sha256(`email-verification:hour:${account.id}`)],
+    );
+    if (result.rows.some(({ attempts, kind }) => attempts > (kind === "minute" ? 1 : 5))) {
+      throw new AppError(429, "Please wait before requesting another verification email.");
+    }
+    const url = new URL("/users/verify", config.publicOrigin);
+    url.searchParams.set("code", sealSecret(verificationKey, JSON.stringify({
+      purpose: "verify-email", id: account.id, email: account.email, expires: Date.now() + 86_400_000,
+    })));
+    await sendTransactionalEmail(config.brevo.apiKey, {
+      from: `verify@${config.platformDomain}`, to: account.email, subject: "Verify your email for MTNMail",
+      text: `Confirm your email to finish setting up MTNMail. This link expires in 24 hours.\n\n${url.href}\n\nIf you didn’t create an account, you can ignore this email.`,
+      html: `<main style="font:16px system-ui;color:#1e3028;max-width:520px;margin:32px auto"><p><strong>MTNMail</strong></p><h1 style="font:36px Georgia,serif">Verify your email</h1><p>Confirm your email to finish setting up MTNMail. This link expires in 24 hours.</p><p><a style="display:inline-block;padding:12px 18px;background:#215440;color:white;border-radius:9px" href="${escapeHtml(url.href)}">Verify email</a></p><p>If you didn’t create an account, you can ignore this email.</p></main>`,
+    });
+  };
   const authPage = async (reply: FastifyReply, view: AccountView, email: string, error: string, notice: string, status = 200) => {
     const nonce = randomToken(16);
     if (config.identity) reply.setCookie("mtnmail_nonce", nonce, { ...publicCookie(config.publicOrigin), maxAge: 600 });
+    const stripe = await activeStripe(db, config);
     return reply.code(status).type("text/html").send(usersPage({
       account: null,
       view,
       email,
-      stripeEnabled: Boolean(config.stripe),
+      stripeEnabled: Boolean(stripe),
       passwordReset: Boolean(config.identity),
       error,
       notice,
-      signupOpen: await signupIsOpen(db, config),
-      stripeTestMode: config.stripe?.mode === "test",
+      signupOpen: await signupIsOpen(db, config, stripe),
+      stripeTestMode: stripe?.mode === "test",
       googleClientId: config.identity?.googleClientId ?? null,
       nonce,
     }));
+  };
+  const rateLimited = (request: FastifyRequest, reply: FastifyReply, view: AccountView, email: string) => {
+    const message = "Too many attempts. Wait a minute, then try again.";
+    reply.header("retry-after", "60");
+    if (request.headers.accept?.includes("application/json")) return reply.code(429).send({ error: message });
+    return authPage(reply, view, email, message, "", 429);
   };
 
   app.get("/admin", async (_request, reply) => reply.redirect("/users"));
@@ -72,23 +105,27 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
       return authPage(reply, view, account?.email ?? "", error, notice);
     }
 
+    const stripe = await activeStripe(db, config);
     const [domains, mailboxes, subscription] = await Promise.all([
       listDomains(db, session.adminId),
       db.query<{ n: number }>("SELECT count(*)::int AS n FROM mailboxes WHERE admin_id = $1 AND status = 'active'", [session.adminId]),
-      config.stripe ? readSubscription(db, session.adminId) : null,
+      stripe ? readSubscription(db, session.adminId, stripe.mode ?? "test") : null,
     ]);
-    const notice = params.get("billing") === "success"
-      ? hasActiveSubscription(subscription, config.stripe?.mode) ? "Your billing setup is complete. You can create a mailbox." : "We’re waiting for payment setup to be confirmed. Refresh this page in a moment."
+    const notice = params.get("verification") === "sent" ? "A new verification email is on its way."
+      : params.get("verification") === "failed" ? "We couldn’t send the verification email. Request another link below."
+      : params.get("verification") === "wait" ? "Please wait before requesting another verification email."
+      : params.get("billing") === "success"
+      ? hasActiveSubscription(subscription, stripe?.mode) ? "Your billing setup is complete. You can create a mailbox." : "We’re waiting for payment setup to be confirmed. Refresh this page in a moment."
       : params.get("billing") === "canceled" ? "Checkout was canceled. You can restart it from your domain page."
         : params.get("billing") === "error" ? "Could not open Checkout. Try again from your domain page." : "";
     return reply.type("text/html").send(usersPage({
       account: {
         email: account.email, csrf: session.csrf, domains, mailboxCount: mailboxes.rows[0]?.n ?? 0,
-        billingReady: !config.stripe || hasActiveSubscription(subscription, config.stripe.mode), subscription, needsEmailVerification,
+        billingReady: !stripe || hasActiveSubscription(subscription, stripe.mode), subscription, needsEmailVerification,
       },
       view: "signin",
       email: "",
-      stripeEnabled: Boolean(config.stripe),
+      stripeEnabled: Boolean(stripe),
       passwordReset: Boolean(config.identity),
       error,
       notice,
@@ -99,10 +136,54 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
     }));
   });
 
+  app.get("/users/verify", async (request, reply) => {
+    const code = field(request.query, "code");
+    const valid = code.length > 0 && code.length <= 2048;
+    return reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer")
+      .code(valid ? 200 : 400).type("text/html").send(verificationPage(valid ? "confirm" : "invalid", code));
+  });
+
+  app.post("/users/verify", async (request, reply) => {
+    const code = field(request.body, "code");
+    let claim: { purpose?: string; id?: string; email?: string; expires?: number } | null = null;
+    try {
+      if (code.length <= 2048 && /^v1\.(?:[\w-]+\.){2}[\w-]+$/.test(code)) claim = JSON.parse(openSecret(verificationKey, code));
+    } catch { /* Invalid code. */ }
+    const result = claim?.purpose === "verify-email" && typeof claim.id === "string" && /^[\da-f-]{36}$/i.test(claim.id)
+      && typeof claim.email === "string" && typeof claim.expires === "number" && claim.expires > Date.now()
+      ? await db.query(
+        "UPDATE admins SET email_verified = true WHERE id = $1 AND email = $2 AND identity_subject IS NOT NULL AND status <> 'disabled' RETURNING id",
+        [claim.id, claim.email],
+      )
+      : null;
+    return reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer")
+      .code(result?.rowCount ? 200 : 400).type("text/html").send(verificationPage(result?.rowCount ? "verified" : "invalid"));
+  });
+
+  app.post("/users/verification/resend", async (request, reply) => {
+    const session = await admin(db, request);
+    if (!session?.adminId) return reply.redirect("/users");
+    if (field(request.body, "csrf") !== session.csrf) throw new AppError(403, "The form expired. Reload the page.");
+    const account = (await db.query<{ id: string; email: string }>(
+      "SELECT id, email FROM admins WHERE id = $1 AND identity_subject IS NOT NULL AND NOT email_verified",
+      [session.adminId],
+    )).rows[0];
+    if (!account) return reply.redirect("/users");
+    try {
+      await sendVerification(account);
+      return reply.redirect("/users?verification=sent");
+    } catch (error) {
+      return reply.redirect(error instanceof AppError && error.status === 429 ? "/users?verification=wait" : "/users?verification=failed");
+    }
+  });
+
   app.post("/users/session", async (request, reply) => {
     const email = field(request.body, "email");
     const password = field(request.body, "password");
     const signup = field(request.body, "mode") === "signup";
+    if (!(await throttleLogin(db, request.ip, email, "/users/session"))) {
+      return rateLimited(request, reply, signup ? "signup" : "signin", email);
+    }
     try {
       if (signup) {
         requirePasswordConfirmation(password, field(request.body, "passwordConfirmation"));
@@ -111,10 +192,13 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
           const identity = createIdentityClient(config.identity);
           const tokens = await identity.password(email, password, true);
           const claim = await identity.claims(tokens.idToken);
-          if (!claim.emailVerified) await identity.sendVerification(tokens.idToken, verificationReturn);
           const account = await linkIdentityAdmin(db, claim, config);
           const session = await openSession(db, "admin", { adminId: account.id });
           reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
+          if (!claim.emailVerified) {
+            try { await sendVerification(account); }
+            catch { return reply.redirect("/users?verification=failed"); }
+          }
           return reply.redirect("/users");
         }
         const created = await registerAdmin(db, email, password, config);
@@ -147,6 +231,7 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
   app.post("/users/reset", async (request, reply) => {
     if (!config.identity) return reply.redirect("/users");
     const email = field(request.body, "email");
+    if (!(await throttleLogin(db, request.ip, email, "/users/reset"))) return rateLimited(request, reply, "reset", email);
     try {
       await createIdentityClient(config.identity).resetPassword(email, config.publicOrigin);
     } catch (error) {
@@ -166,10 +251,13 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
       if (signup) await requireOpenSignup(db, config);
       const tokens = await identity.password(email, password, signup);
       const claim = await identity.claims(tokens.idToken);
-      if (signup && !claim.emailVerified) await identity.sendVerification(tokens.idToken, verificationReturn);
       const account = await linkIdentityAdmin(db, claim, config);
       const session = await openSession(db, "admin", { adminId: account.id });
       reply.setCookie("mtnmail_admin", session.token, publicCookie(config.publicOrigin));
+      if (signup && !claim.emailVerified) {
+        try { await sendVerification(account); }
+        catch { return reply.redirect("/users?verification=failed"); }
+      }
       return reply.redirect("/users");
     } catch (error) {
       asApp(error);
@@ -207,8 +295,9 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
   app.post("/admin/checkout", async (request, reply) => {
     const session = await admin(db, request);
     if (!session?.adminId) return reply.redirect("/users");
-    if (!config.stripe) throw new AppError(503, "Billing is unavailable.");
     if (field(request.body, "csrf") !== session.csrf) throw new AppError(403, "The form expired. Reload the page.");
+    const stripe = await activeStripe(db, config);
+    if (!stripe) throw new AppError(503, "Billing is unavailable.");
     const domainId = field(request.body, "domainId");
     const domain = domainId ? await getDomain(db, session.adminId, domainId) : null;
     if (domain && domain.state !== "verified") return reply.redirect(`/domains/${domain.id}`);
@@ -216,9 +305,12 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
       return reply.redirect("/users");
     }
     const returnPath = domain ? `/domains/${domain.id}` : "/users";
+    if (config.stripeSandbox && field(request.body, "stripeMode") !== (stripe.mode ?? "test")) {
+      return reply.redirect(`${returnPath}?billing=mode-changed`);
+    }
     const row = await db.query<{ email: string }>("SELECT email FROM admins WHERE id = $1", [session.adminId]);
     try {
-      const url = await startCheckout(db, config.stripe, config.publicOrigin, session.adminId, row.rows[0]?.email ?? "", returnPath);
+      const url = await startCheckout(db, stripe, config.publicOrigin, session.adminId, row.rows[0]?.email ?? "", returnPath);
       return reply.redirect(url);
     } catch (error) {
       if (!(error instanceof BillingError)) throw error;
@@ -253,7 +345,11 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
 
   app.post("/v1/domains/:id/mailboxes", async (request) => {
     const session = await requireJsonAdmin(db, request);
-    const mailbox = await createMailbox(db, session.adminId!, (request.params as { id: string }).id, field(request.body, "local"), field(request.body, "password"), config, field(request.body, "senderName"));
+    const promoCode = field(request.body, "promoCode");
+    if (promoCode.trim() && !(await throttleLogin(db, request.ip, session.adminId!, "promo"))) {
+      throw new AppError(429, "Too many promo code attempts. Try again in a minute.");
+    }
+    const mailbox = await createMailbox(db, session.adminId!, (request.params as { id: string }).id, field(request.body, "local"), field(request.body, "password"), config, field(request.body, "senderName"), promoCode);
     return mailbox;
   });
 
@@ -319,12 +415,12 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
   });
 }
 
-async function receiveStripe(db: pg.Pool, config: Config, request: FastifyRequest, reply: FastifyReply) {
-  if (!config.stripe) return reply.code(503).send({ error: "Stripe is not configured." });
+async function receiveStripe(db: pg.Pool, stripe: StripeConfig | null | undefined, request: FastifyRequest, reply: FastifyReply) {
+  if (!stripe) return reply.code(503).send({ error: "Stripe is not configured." });
   const payload = request.body instanceof Buffer ? request.body : Buffer.from("");
   try {
-    const event = acceptStripeEvent(config.stripe.webhookSecret, payload, request.headers["stripe-signature"] as string | undefined, config.stripe.mode);
-    await applyStripeEvent(db, config.stripe, event);
+    const event = acceptStripeEvent(stripe.webhookSecret, payload, request.headers["stripe-signature"] as string | undefined, stripe.mode);
+    await applyStripeEvent(db, stripe, event);
     return { received: true };
   } catch (error) {
     asApp(error);

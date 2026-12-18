@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { domainPage } from "../src/pages.js";
 import type { DnsRecord } from "../src/records.js";
+import type { DnsProviderName } from "../src/dns-provider.js";
 
 const records: DnsRecord[] = [
   { type: "MX", host: "asdfs.site", value: "10 mx.mtnmail.test", source: "mtnmail" },
   { type: "TXT", host: "asdfs.site", value: "v=spf1 include:spf.brevo.com -all", source: "mtnmail" },
 ];
 
-function html(provider: "namecom" | "hostinger" | "godaddy" | null, nameservers: string[]): string {
+function html(provider: DnsProviderName | null, nameservers: string[]): string {
   return domainPage({
     id: "sample-domain",
     csrf: "csrf-token",
@@ -23,22 +24,22 @@ function html(provider: "namecom" | "hostinger" | "godaddy" | null, nameservers:
     revealedKey: null,
     error: "",
     billingReady: true,
-    dns: { provider, nameservers },
+    dns: { provider, nameservers, dnsEgressIp: "192.0.2.10" },
   });
 }
 
 test("a Name.com domain offers manual setup and API credentials", () => {
   const page = html("namecom", ["ns1.name.com", "ns2.name.com"]);
   assert.match(page, /Open My Domains, select your domain, then open Manage DNS Records/);
-  assert.match(page, /<h2>Set up DNS<\/h2>/);
-  assert.match(page, /<label for="dns-manual">Manual<\/label>/);
-  assert.match(page, /<label for="dns-api">API<\/label>/);
+  assert.match(page, /<h2>Add DNS records<\/h2>/);
+  assert.match(page, /<label for="dns-manual">Add manually<\/label>/);
+  assert.match(page, /<label for="dns-api">Use an API key<\/label>/);
   assert.match(page, /id="dns-manual" name="dns-method" aria-controls="dns-manual-panel" checked/);
   assert.match(page, /<progress id="dns-activity-progress"/);
   assert.doesNotMatch(page, /<summary>Provider login<\/summary>/);
-  assert.match(page, /We’ll check your DNS and verify your domain for email/);
-  assert.match(page, /<summary>What we verify<\/summary>/);
-  assert.match(page, /<strong>Email sending authentication\.<\/strong>/);
+  assert.match(page, /confirm your domain can send mail/);
+  assert.match(page, /<summary>DNS verification details<\/summary>/);
+  assert.match(page, /public DNS/);
   assert.match(page, /Check verification now/);
   assert.doesNotMatch(page, /\bBrevo\b/);
   assert.match(page, /Get a Name\.com API credential/);
@@ -51,6 +52,8 @@ test("a Name.com domain offers manual setup and API credentials", () => {
   assert.match(page, /mx\.mtnmail\.test/);
   assert.match(page, /Priority 10/);
   assert.match(page, /data-copy="dns-records-text"/);
+  assert.match(page, /aria-label="Copy MX value for asdfs.site"/);
+  assert.ok(page.indexOf('data-copy="dns-records-text"') < page.indexOf('class="actions dns-manual-action"'));
   assert.match(page, /dns-records-text/);
   assert.match(page, /domainPath \+ "\/status"/);
   assert.match(page, /website password stays at Name\.com/);
@@ -89,4 +92,13 @@ test("an unknown DNS host keeps the manual check and hides API forms", () => {
   assert.doesNotMatch(page, /class="dns-segments"/);
   assert.doesNotMatch(page, /name="action" value="dns-api"/);
   assert.doesNotMatch(page, /Sign in at/);
+});
+
+test("Dynadot asks for a production key and secret and shows the server IP", () => {
+  const page = html("dynadot", ["ns1.dyna-ns.net", "ns2.dyna-ns.net"]);
+  assert.match(page, /Get a Dynadot API credential/);
+  assert.match(page, /Production API key<input name="token" type="password"/);
+  assert.match(page, /API secret key<input name="secret" type="password"/);
+  assert.match(page, /<code>192\.0\.2\.10<\/code>/);
+  assert.match(page, /\/help\/question\/find-API-settings/);
 });

@@ -1,17 +1,19 @@
-import { loadConfig, signupStripeMode } from "../src/config.js";
+import { loadConfig } from "../src/config.js";
 import { createPool } from "../src/db.js";
 import { launchProviders } from "../src/launch.js";
+import { activeStripe } from "../src/service.js";
 
 const config = loadConfig();
 const db = createPool(config.databaseUrl);
 try {
-  const provider = await launchProviders(config);
+  const stripe = await activeStripe(db, config);
+  const provider = await launchProviders(config, stripe);
   const { rows } = await db.query<{ brevo_daily_ceiling: number | null; circuit_open: boolean }>(
     "SELECT brevo_daily_ceiling, circuit_open FROM platform_settings WHERE id = 1",
   );
   const settings = rows[0];
   const checks = {
-    [signupStripeMode(config) === "live" ? "liveStripePriceAndWebhook" : "testStripePriceAndWebhook"]: provider.stripe,
+    [stripe?.mode === "live" ? "liveStripePriceAndWebhook" : "testStripePriceAndWebhook"]: provider.stripe,
     authenticatedStalwartRelay: provider.stalwart,
     liveBrevoRelay: config.brevoMode === "live" && provider.brevo,
     googleIdentityDeletionCredential: Boolean(config.identity?.serviceAccount),

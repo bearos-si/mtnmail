@@ -9,6 +9,7 @@ User=mtnmail
 Group=mtnmail
 WorkingDirectory=/var/lib/mtnmail-stalwart
 EnvironmentFile=/etc/mtnmail/stalwart.env
+Environment=MTNMAIL_CALENDAR_TEMPLATE_PATH=/etc/mtnmail/calendar-invite.html
 ExecStart=/opt/mtnmail/bin/stalwart --config=/var/lib/mtnmail-stalwart/config.json
 Restart=on-failure
 RestartSec=5

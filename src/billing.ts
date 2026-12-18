@@ -1,5 +1,5 @@
 import type pg from "pg";
-import { TRIAL_DAYS, type StripeConfig } from "./config.js";
+import { TRIAL_DAYS, type StripeConfig, type StripeMode } from "./config.js";
 import { stripeSignatureMatches } from "./crypto.js";
 
 export class BillingError extends Error {
@@ -20,10 +20,10 @@ export type Subscription = {
   stripe_mode: "test" | "live";
 };
 
-export async function readSubscription(db: pg.Pool, adminId: string): Promise<Subscription | null> {
+export async function readSubscription(db: pg.Pool, adminId: string, mode: StripeMode): Promise<Subscription | null> {
   const result = await db.query<Subscription>(
-    "SELECT status, trial_ends_at, stripe_subscription_id, stripe_mode FROM subscriptions WHERE admin_id = $1",
-    [adminId],
+    "SELECT status, trial_ends_at, stripe_subscription_id, stripe_mode FROM subscriptions WHERE admin_id = $1 AND stripe_mode = $2",
+    [adminId, mode],
   );
   return result.rows[0] ?? null;
 }
@@ -65,14 +65,15 @@ export async function startCheckout(db: pg.Pool, stripeConfig: StripeConfig, ori
   if (row && row.status !== "canceled" && row.stripe_customer_id) {
     throw new BillingError(409, "This account already has a subscription. New addresses update its quantity.");
   }
-  const attempt = await db.query<{ attempt_id: string; return_path: string }>(
-    `INSERT INTO stripe_checkout_attempts (admin_id, return_path, expires_at, stripe_mode)
-     VALUES ($1, $2, now() + interval '25 hours', $3)
-     ON CONFLICT (admin_id) DO UPDATE SET
-       attempt_id = CASE WHEN stripe_checkout_attempts.expires_at <= now() OR stripe_checkout_attempts.stripe_mode <> EXCLUDED.stripe_mode THEN gen_random_uuid() ELSE stripe_checkout_attempts.attempt_id END,
-       return_path = CASE WHEN stripe_checkout_attempts.expires_at <= now() OR stripe_checkout_attempts.stripe_mode <> EXCLUDED.stripe_mode THEN EXCLUDED.return_path ELSE stripe_checkout_attempts.return_path END,
-       expires_at = CASE WHEN stripe_checkout_attempts.expires_at <= now() OR stripe_checkout_attempts.stripe_mode <> EXCLUDED.stripe_mode THEN EXCLUDED.expires_at ELSE stripe_checkout_attempts.expires_at END, stripe_mode = EXCLUDED.stripe_mode
-     RETURNING attempt_id, return_path`,
+  const attempt = await db.query<{ attempt_id: string; return_path: string; branded_checkout: boolean }>(
+    `INSERT INTO stripe_checkout_attempts (admin_id, return_path, expires_at, stripe_mode, branded_checkout)
+     VALUES ($1, $2, now() + interval '25 hours', $3, true)
+     ON CONFLICT (admin_id, stripe_mode) DO UPDATE SET
+       attempt_id = CASE WHEN stripe_checkout_attempts.expires_at <= now() THEN gen_random_uuid() ELSE stripe_checkout_attempts.attempt_id END,
+       return_path = CASE WHEN stripe_checkout_attempts.expires_at <= now() THEN EXCLUDED.return_path ELSE stripe_checkout_attempts.return_path END,
+       expires_at = CASE WHEN stripe_checkout_attempts.expires_at <= now() THEN EXCLUDED.expires_at ELSE stripe_checkout_attempts.expires_at END,
+       branded_checkout = stripe_checkout_attempts.branded_checkout OR stripe_checkout_attempts.expires_at <= now()
+     RETURNING attempt_id, return_path, branded_checkout`,
     [adminId, returnPath, stripeConfig.mode ?? "test"],
   );
   const current = attempt.rows[0]!;
@@ -87,6 +88,7 @@ export async function startCheckout(db: pg.Pool, stripeConfig: StripeConfig, ori
     cancel_url: `${origin}${current.return_path}?billing=canceled`,
     payment_method_collection: "always",
   });
+  if (current.branded_checkout) params.set("branding_settings[display_name]", "MTNMail");
   if (!row?.trial_ends_at) params.set("subscription_data[trial_period_days]", String(TRIAL_DAYS));
   if (row?.stripe_customer_id) params.set("customer", row.stripe_customer_id);
   else params.set("customer_email", email);
@@ -112,18 +114,21 @@ export async function changeSeatQuantity(stripeConfig: StripeConfig, subscriptio
   await stripe(stripeConfig.secretKey, "POST", `/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, params);
 }
 
-export async function deleteStripeAccount(config: StripeConfig, customerId: string | null, subscriptionId: string | null): Promise<void> {
-  const subscriptions = new Set<string>();
-  if (subscriptionId) subscriptions.add(subscriptionId);
+export async function deleteStripeAccount(secret: string, customerId: string | null, subscriptionId: string | null): Promise<void> {
   if (customerId) {
-    const listed = await stripe(config.secretKey, "GET", `/v1/subscriptions?customer=${encodeURIComponent(customerId)}&status=all&limit=100`);
-    const rows = Array.isArray(listed.data) ? (listed.data as Array<Record<string, unknown>>) : [];
-    for (const row of rows) if (typeof row.id === "string") subscriptions.add(row.id);
+    const path = `/v1/customers/${encodeURIComponent(customerId)}`;
+    // Stripe retains a deleted customer marker and cancels subscriptions when it deletes the customer.
+    const customer = await stripe(secret, "GET", path);
+    if (customer.id !== customerId) throw new BillingError(502, "Stripe returned a different customer.");
+    if (customer.deleted === true) return;
+    const deleted = await stripe(secret, "DELETE", path);
+    if (deleted.id !== customerId || deleted.deleted !== true) throw new BillingError(502, "Stripe did not confirm customer deletion.");
+  } else if (subscriptionId) {
+    const path = `/v1/subscriptions/${encodeURIComponent(subscriptionId)}`;
+    const subscription = await stripe(secret, "GET", path);
+    if (subscription.id !== subscriptionId) throw new BillingError(502, "Stripe returned a different subscription.");
+    if (subscription.status !== "canceled" && subscription.status !== "incomplete_expired") await stripe(secret, "DELETE", path);
   }
-  for (const id of subscriptions) {
-    await stripe(config.secretKey, "DELETE", `/v1/subscriptions/${encodeURIComponent(id)}`, undefined, { allowMissing: true });
-  }
-  if (customerId) await stripe(config.secretKey, "DELETE", `/v1/customers/${encodeURIComponent(customerId)}`, undefined, { allowMissing: true });
 }
 
 export function acceptStripeEvent(secret: string, payload: Buffer, header: string | undefined, mode: "test" | "live" = "test"): StripeObject {
@@ -177,13 +182,13 @@ export async function applyStripeEvent(db: pg.Pool, config: StripeConfig, event:
     await client.query(
       `INSERT INTO subscriptions (admin_id, quantity, status, trial_ends_at, stripe_customer_id, stripe_subscription_id, stripe_mode, past_due_since)
        SELECT id, $2, $3, $4, $5, $6, $7, CASE WHEN $3 = 'past_due' THEN now() ELSE NULL END FROM admins WHERE id = $1 AND status <> 'disabled'
-       ON CONFLICT (admin_id) DO UPDATE SET quantity = EXCLUDED.quantity, status = EXCLUDED.status,
+       ON CONFLICT (admin_id, stripe_mode) DO UPDATE SET quantity = EXCLUDED.quantity, status = EXCLUDED.status,
          trial_ends_at = COALESCE(EXCLUDED.trial_ends_at, subscriptions.trial_ends_at),
-         stripe_customer_id = EXCLUDED.stripe_customer_id, stripe_subscription_id = EXCLUDED.stripe_subscription_id, stripe_mode = EXCLUDED.stripe_mode,
+         stripe_customer_id = EXCLUDED.stripe_customer_id, stripe_subscription_id = EXCLUDED.stripe_subscription_id,
          past_due_since = CASE WHEN EXCLUDED.status = 'past_due' THEN COALESCE(subscriptions.past_due_since, now()) END,
          updated_at = now()
        WHERE subscriptions.stripe_subscription_id = EXCLUDED.stripe_subscription_id
-         OR (EXCLUDED.status IN ('trialing', 'active') AND (subscriptions.stripe_subscription_id IS NULL OR subscriptions.status = 'canceled' OR subscriptions.stripe_mode <> EXCLUDED.stripe_mode))`,
+         OR (EXCLUDED.status IN ('trialing', 'active') AND (subscriptions.stripe_subscription_id IS NULL OR subscriptions.status = 'canceled'))`,
       [adminId, quantity, status, trialEnd, customer, subscriptionId, config.mode ?? "test"],
     );
     await client.query("COMMIT");

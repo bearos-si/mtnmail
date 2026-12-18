@@ -5,8 +5,9 @@ import formbody from "@fastify/formbody";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type pg from "pg";
 import { hasActiveSubscription, readSubscription } from "./billing.js";
-import type { Config } from "./config.js";
+import { sandboxSignupAllowed, stripeProfile, type Config } from "./config.js";
 import { AppError } from "./service.js";
+import { sha256 } from "./crypto.js";
 import { asSystem, scoped } from "./db.js";
 import { submitMailboxMessage } from "./submission.js";
 import { Refusal, usageForMailbox } from "./quota.js";
@@ -17,8 +18,9 @@ import { listMessages } from "./mailstore.js";
 import { handleMcp } from "./mcp.js";
 import * as pages from "./pages.js";
 import { registerProduct } from "./product.js";
-import { landingPage } from "./site.js";
-import { detectDnsProvider, lookupNameservers, type DnsCredential, type DnsProviderName, type DnsUpdateProgress } from "./dns-provider.js";
+import { agentGuide, landingPage } from "./site.js";
+import { brandIcon } from "./onboarding.js";
+import { detectDnsProvider, lookupNameservers, type DnsCredential, type DnsUpdateProgress } from "./dns-provider.js";
 
 type Form = Record<string, string | undefined>;
 
@@ -49,7 +51,7 @@ function sendError(reply: FastifyReply, error: unknown, json: boolean): FastifyR
   const status = error instanceof AppError ? error.status : error instanceof Error && error.message === "csrf" ? 403 : 500;
   const message = status === 500 ? "Something went wrong." : error instanceof Error ? error.message : "Request failed.";
   if (json) return reply.code(status).send({ error: message });
-  return reply.code(status).type("text/html").send(pages.guestPage("Mtnmail", message, "login"));
+  return reply.code(status).type("text/html").send(pages.guestPage("MTNMail", message, "login"));
 }
 
 export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInstance> {
@@ -66,8 +68,8 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
   await app.register(formbody);
 
   const loginPaths = new Map([
-    ["/login", "email"], ["/register", "email"], ["/users/session", "email"],
-    ["/admin/password", "email"], ["/users/reset", "email"], ["/admin/reset", "email"],
+    ["/login", "email"], ["/register", "email"],
+    ["/admin/password", "email"], ["/admin/reset", "email"],
     ["/admin/google", ""], ["/mail/login", "address"],
   ]);
   app.addHook("preHandler", async (request, reply) => {
@@ -86,17 +88,27 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
   });
 
   app.get("/health", async () => ({ ok: true }));
+  app.get("/brand.svg", async (_request, reply) => reply.type("image/svg+xml").send(brandIcon));
+  app.get("/favicon.ico", async (_request, reply) => reply.redirect("/mtnmail/favicon.ico"));
+
+  const guide = agentGuide(config.publicOrigin);
+  app.get("/agents", async (_request, reply) => reply.type("text/html").send(guide.html));
+  app.get("/agents.md", async (_request, reply) => reply.type("text/markdown; charset=utf-8").send(guide.markdown));
 
   app.get("/", async (request, reply) => {
-    const [signupOpen, session] = await Promise.all([svc.signupIsOpen(db, config), adminSession(db, request)]);
+    const [stripe, session] = await Promise.all([svc.activeStripe(db, config), adminSession(db, request)]);
     return reply.type("text/html").send(landingPage({
-      signupOpen,
+      signupOpen: await svc.signupIsOpen(db, config, stripe),
       signedIn: Boolean(session),
-      stripeMode: config.stripe ? config.stripe.mode ?? "test" : null,
+      stripeMode: stripe ? stripe.mode ?? "test" : null,
     }));
   });
-  app.get("/mtnmail", async (_request, reply) => reply.redirect("/mail"));
-  app.get("/mtnmail/", async (_request, reply) => reply.redirect("/mail"));
+  for (const path of ["/mtnmail", "/mtnmail/"]) {
+    app.get<{ Querystring: { address?: string } }>(path, async (request, reply) => {
+      const address = typeof request.query.address === "string" ? request.query.address.slice(0, 254) : "";
+      return reply.redirect(address ? `/mail/login?address=${encodeURIComponent(address)}` : "/mail");
+    });
+  }
 
   app.get("/login", async (_request, reply) => reply.redirect("/users?view=signin"));
   app.get("/register", async (_request, reply) => reply.redirect("/users?view=signup"));
@@ -198,7 +210,9 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     const session = await requireAdmin(db, request);
     const params = request.params as { id: string };
     const query = request.query as { created?: string; billing?: string; dns?: string };
-    return reply.type("text/html").send(await renderDomain(db, config, session, params.id, null, "", query));
+    return reply.type("text/html").send(await renderDomain(db, config, session, params.id, null, "", {
+      ...query, promoSessionHash: query.billing === "promo-ready" ? sha256(request.cookies.mtnmail_admin!) : undefined,
+    }));
   });
 
   app.get("/domains/:id/dns-setup", async (request, reply) => {
@@ -209,7 +223,9 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     return reply.type("text/html").send(pages.domainDnsSetup({
       csrf: session.csrf, name: domain.name, records, nameservers,
       provider: detectDnsProvider(nameservers), dnsVerified: domain.dns_verified, observed: svc.publicDnsObservation(domain.dns_observed),
+      recordChecks: domain.dns_record_checks,
       apiSelected: Boolean(dnsUpdates.has(id) || domain.dns_api_published_at),
+      dnsEgressIp: config.dnsEgressIp,
     }));
   });
 
@@ -219,7 +235,8 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     const domain = await svc.getDomain(db, session.adminId!, params.id);
     const query = request.query as { billing?: string };
     if (query.billing === "1") {
-      return { billingReady: !config.stripe || hasActiveSubscription(await readSubscription(db, session.adminId!), config.stripe?.mode) };
+      const stripe = await svc.activeStripe(db, config);
+      return { billingReady: !stripe || hasActiveSubscription(await readSubscription(db, session.adminId!, stripe.mode ?? "test"), stripe.mode) };
     }
     return {
       ...domainVerificationStatus(domain),
@@ -232,6 +249,7 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     const session = await requireAdmin(db, request);
     const params = request.params as { id: string };
     const body = form(request);
+    const json = wantsJson(request);
     assertCsrf(session, body.csrf ?? request.headers["x-mtnmail-csrf"]);
     try {
       if (body.action === "dev-publish") await svc.markDevDns(db, session.adminId!, params.id, svc.canSimulateDns(config));
@@ -261,19 +279,36 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
           dnsUpdates.delete(id);
         }
       }
+      if (body.action === "verify-promo" || (body.action === "mailbox" && json && body.promoCode?.trim())) {
+        if (!(await throttleLogin(db, request.ip, session.adminId!, "promo"))) {
+          throw new AppError(429, "Too many promo code attempts. Try again in a minute.");
+        }
+      }
+      if (body.action === "verify-promo") {
+        await svc.verifyMailboxPromo(db, session.adminId!, params.id, sha256(request.cookies.mtnmail_admin!), body.promoCode ?? "");
+        return reply.redirect(`/domains/${params.id}?billing=promo-ready`, 303);
+      }
       if (body.action === "mailbox") {
-        if (!wantsJson(request)) svc.requirePasswordConfirmation(body.password ?? "", body.passwordConfirmation);
-        const mailbox = await svc.createMailbox(db, session.adminId!, params.id, body.local ?? "", body.password ?? "", config, body.senderName);
-        if (wantsJson(request)) return { id: mailbox.id, address: mailbox.address, senderName: mailbox.sender_name };
+        if (!json) svc.requirePasswordConfirmation(body.password ?? "", body.passwordConfirmation);
+        const promo = body.promoGrant !== undefined
+          ? { id: body.promoGrant, sessionHash: sha256(request.cookies.mtnmail_admin!) }
+          : json ? body.promoCode : undefined;
+        const mailbox = await svc.createMailbox(db, session.adminId!, params.id, body.local ?? "", body.password ?? "", config,
+          body.senderName, promo, config.stripeSandbox && !json ? body.stripeMode ?? "" : body.stripeMode);
+        if (json) return { id: mailbox.id, address: mailbox.address, senderName: mailbox.sender_name, promoApplied: mailbox.promo_applied };
         return reply.redirect(`/domains/${params.id}?created=${encodeURIComponent(mailbox.address)}`);
       }
       return reply.redirect(`/domains/${params.id}`);
     } catch (error) {
-      if (wantsJson(request)) return sendError(reply, error, true);
+      if (json) return sendError(reply, error, true);
       const message = error instanceof AppError ? error.message : "That action failed.";
       if (body.next === "users") return reply.redirect(`/users?error=${encodeURIComponent(message)}`);
       return reply.code(error instanceof AppError ? error.status : 400).type("text/html").send(
-        await renderDomain(db, config, session, params.id, null, message, { local: body.local, senderName: body.senderName, dns: "1" }),
+        await renderDomain(db, config, session, params.id, null, message, {
+          local: body.local, senderName: body.senderName, dns: "1",
+          billing: body.promoGrant !== undefined ? "promo-ready" : body.action === "verify-promo" ? "promo" : undefined,
+          promoSessionHash: body.promoGrant !== undefined ? sha256(request.cookies.mtnmail_admin!) : undefined,
+        }),
       );
     }
   });
@@ -331,7 +366,10 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     return reply.redirect(`/domains/${mailbox.rows[0]?.domain_id ?? ""}`);
   });
 
-  app.get("/mail/login", async (_request, reply) => reply.type("text/html").send(pages.mailLoginPage("")));
+  app.get<{ Querystring: { address?: string } }>("/mail/login", async (request, reply) => {
+    const address = typeof request.query.address === "string" ? request.query.address.slice(0, 254) : "";
+    return reply.type("text/html").send(pages.mailLoginPage("", address));
+  });
 
   app.post("/mail/login", async (request, reply) => {
     const body = form(request);
@@ -468,7 +506,6 @@ async function renderMail(db: pg.Pool, config: Config, session: Session, error: 
     error,
     notice,
     revealedKey,
-    mcpUrl: `${config.publicOrigin}/mcp`,
     inbox,
     sent,
     events,
@@ -482,28 +519,33 @@ async function mailboxAddress(db: pg.Pool, mailboxId: string): Promise<string> {
 
 async function renderDomain(
   db: pg.Pool, config: Config, session: Session, domainId: string, revealedKey: string | null, error: string,
-  options: { created?: string; billing?: string; local?: string; senderName?: string; dns?: string } = {},
+  options: { created?: string; billing?: string; local?: string; senderName?: string; dns?: string; promoSessionHash?: string } = {},
 ) {
   const domain = await svc.getDomain(db, session.adminId!, domainId);
+  const stripe = await svc.activeStripe(db, config);
   const renderDns = options.dns === "1" && domain.state !== "verified";
-  const [records, mailboxes, subscription, nameservers] = await Promise.all([
+  const [records, mailboxes, subscription, nameservers, promoGrant] = await Promise.all([
     renderDns || domain.state === "verified" ? svc.recordsFor(db, domain) : [],
     svc.listMailboxes(db, session.adminId!, domain.id),
-    config.stripe && domain.state === "verified" ? readSubscription(db, session.adminId!) : null,
+    stripe && domain.state === "verified" ? readSubscription(db, session.adminId!, stripe.mode ?? "test") : null,
     renderDns ? lookupNameservers(domain.name) : [],
+    options.promoSessionHash && domain.state === "verified"
+      ? svc.mailboxPromoGrantId(db, session.adminId!, domain.id, options.promoSessionHash) : undefined,
   ]);
   const withUsage = await Promise.all(mailboxes.map(async (mailbox) => ({ ...mailbox, ...await usageForMailbox(db, mailbox.id) })));
-  const billingReady = !config.stripe || hasActiveSubscription(subscription, config.stripe?.mode);
+  const billingReady = !stripe || hasActiveSubscription(subscription, stripe.mode);
   return pages.domainPage({
     id: domain.id,
     csrf: session.csrf,
     name: domain.name,
     state: domain.state,
     dnsVerified: domain.dns_verified,
+    dnsStarted: Boolean(domain.dns_record_checks.length || domain.dns_api_published_at || domain.dns_verified),
+    recordChecks: domain.dns_record_checks,
     mailboxPasswordPolicy: config.stalwart?.passwordPolicy,
-    billingEnabled: Boolean(config.stripe),
+    billingEnabled: Boolean(stripe),
     apiSelected: Boolean(domain.dns_api_published_at),
-    billingTestMode: config.stripe?.mode !== "live",
+    billingTestMode: stripe?.mode !== "live",
     observed: svc.publicDnsObservation(domain.dns_observed),
     records,
     devTools: svc.canSimulateDns(config),
@@ -512,10 +554,11 @@ async function renderDomain(
     error,
     createdAddress: mailboxes.find((mailbox) => mailbox.address === options.created)?.address,
     billingReady,
+    promoGrant,
     billingReturn: options.billing,
     local: options.local,
     senderName: options.senderName,
-    dns: renderDns ? { provider: detectDnsProvider(nameservers), nameservers } : null,
+    dns: renderDns ? { provider: detectDnsProvider(nameservers), nameservers, dnsEgressIp: config.dnsEgressIp } : null,
   });
 }
 
@@ -525,21 +568,24 @@ function domainVerificationStatus(domain: svc.DomainRow) {
     observed: svc.publicDnsObservation(domain.dns_observed),
     dnsVerified: domain.dns_verified || domain.state === "verified",
     dnsApiPublished: Boolean(domain.dns_api_published_at),
+    dnsStarted: Boolean(domain.dns_record_checks.length || domain.dns_api_published_at || domain.dns_verified),
+    recordChecks: domain.dns_record_checks,
     dnsRecordsReady: domain.brevo_records.length > 0,
   };
 }
 
 function dnsCredential(body: Form): DnsCredential {
   const provider = body.provider;
-  if (provider !== "namecom" && provider !== "hostinger" && provider !== "godaddy") {
-    throw new AppError(400, "Choose Name.com, Hostinger, or GoDaddy.");
+  if (provider !== "namecom" && provider !== "hostinger" && provider !== "godaddy" && provider !== "dynadot") {
+    throw new AppError(400, "Choose Name.com, Hostinger, GoDaddy, or Dynadot.");
   }
   if (body.action === "dns-api-classic") {
     if (provider !== "godaddy") throw new AppError(400, "Classic API keys are available for GoDaddy.");
     return { method: "classic", provider, username: body.username ?? "", secret: body.secret ?? "" };
   }
   if (provider === "namecom") return { method: "api", provider, username: body.username ?? "", token: body.token ?? "" };
-  return { method: "api", provider: provider as Exclude<DnsProviderName, "namecom">, token: body.token ?? "" };
+  if (provider === "dynadot") return { method: "api", provider, token: body.token?.trim() ?? "", secret: body.secret?.trim() ?? "" };
+  return { method: "api", provider, token: body.token ?? "" };
 }
 
 export async function buildSuperadmin(db: pg.Pool, agentToken: string, config: Config): Promise<FastifyInstance> {
@@ -547,18 +593,22 @@ export async function buildSuperadmin(db: pg.Pool, agentToken: string, config: C
   app.addHook("onRequest", (_request, _reply, done) => asSystem(done));
   await app.register(cookie);
   await app.register(formbody);
-  app.setErrorHandler((error, request, reply) => {
+  app.setErrorHandler(async (error, request, reply) => {
     const message = error instanceof AppError ? error.message : "Something went wrong.";
     const status = error instanceof AppError ? error.status : 500;
     if (request.url.startsWith("/v1/")) return reply.code(status).send({ error: message });
-    reply.code(status).type("text/html").send(pages.superPage(emptySuper(message)));
+    if (error instanceof AppError && request.cookies.mtnmail_super) {
+      const session = await readSession(db, "superadmin", request.cookies.mtnmail_super);
+      if (session) return reply.code(status).type("text/html").send(renderSuper(await svc.dashboard(db), session, message, config));
+    }
+    return reply.code(status).type("text/html").send(pages.superPage(emptySuper(message)));
   });
 
   app.get("/", async (request, reply) => {
     const session = await readSession(db, "superadmin", request.cookies.mtnmail_super);
     if (!session) return reply.type("text/html").send(pages.superPage(emptySuper("")));
     const data = await svc.dashboard(db);
-    return reply.type("text/html").send(renderSuper(data, session, ""));
+    return reply.type("text/html").send(renderSuper(data, session, "", config));
   });
 
   app.post("/login", async (request, reply) => {
@@ -599,6 +649,29 @@ export async function buildSuperadmin(db: pg.Pool, agentToken: string, config: C
     assertCsrf(session, form(request).csrf);
     await svc.setCircuit(db, form(request).open === "1");
     return reply.redirect("/");
+  });
+
+  app.post("/promo-codes", async (request, reply) => {
+    const session = await readSession(db, "superadmin", request.cookies.mtnmail_super);
+    if (!session) return reply.redirect("/");
+    const body = form(request);
+    assertCsrf(session, body.csrf);
+    try {
+      await svc.savePromoCode(db, body.code ?? "", body.startsOn ?? "", body.endsOn ?? "");
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      return reply.code(error.status).type("text/html").send(renderSuper(await svc.dashboard(db), session, error.message, config));
+    }
+    return reply.redirect("/#promo-codes");
+  });
+
+  app.post("/stripe-mode", async (request, reply) => {
+    const session = await readSession(db, "superadmin", request.cookies.mtnmail_super);
+    if (!session) return reply.redirect("/");
+    const body = form(request);
+    if (body.csrf !== session.csrf) throw new AppError(403, "The form expired. Reload the page.");
+    await svc.setStripeMode(db, config, body.mode);
+    return reply.redirect("/#stripe-mode");
   });
 
   app.post("/v1/agent", async (request, reply) => {
@@ -693,13 +766,14 @@ function emptySuper(error: string): Parameters<typeof pages.superPage>[0] {
     ceiling: "not set",
     webhookPath: "",
     verifyingDomains: 0,
+    promoCodes: [],
     admins: [],
     events: [],
     audit: [],
   };
 }
 
-function renderSuper(data: Awaited<ReturnType<typeof svc.dashboard>>, session: Session | null, error: string) {
+function renderSuper(data: Awaited<ReturnType<typeof svc.dashboard>>, session: Session | null, error: string, config: Config) {
   const gib = 1024n * 1024n * 1024n;
   const format = (value: bigint) => `${Number(value / gib)} GiB`;
   return pages.superPage({
@@ -714,6 +788,13 @@ function renderSuper(data: Awaited<ReturnType<typeof svc.dashboard>>, session: S
     ceiling: data.ceiling === null ? "not set" : String(data.ceiling),
     webhookPath: `/v1/brevo/events/${data.webhookSecret}`,
     verifyingDomains: data.verifyingDomains,
+    promoCodes: data.promoCodes,
+    stripe: {
+      mode: data.stripeMode ?? (config.stripe ? config.stripe.mode ?? "test" : null),
+      liveConfigured: Boolean(stripeProfile(config, "live")),
+      sandboxConfigured: Boolean(stripeProfile(config, "test")),
+      sandboxSignupAllowed: sandboxSignupAllowed(config),
+    },
     admins: data.admins,
     events: data.events,
     audit: data.audit,

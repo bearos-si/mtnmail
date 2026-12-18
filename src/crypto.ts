@@ -59,7 +59,21 @@ export function stripeSignatureMatches(secret: string, payload: string, header: 
   });
 }
 
-export async function dkimKeypair(): Promise<{ publicB64: string; privatePem: string }> {
+export type DkimAlgorithm = "rsa" | "ed25519";
+
+export function dkimAlgorithm(publicB64: string): DkimAlgorithm {
+  // Ed25519 DNS records store the raw 32-byte key. Existing RSA records store the DER public key.
+  return Buffer.from(publicB64, "base64").length === 32 ? "ed25519" : "rsa";
+}
+
+export async function dkimKeypair(algorithm: DkimAlgorithm = "rsa"): Promise<{ publicB64: string; privatePem: string }> {
+  if (algorithm === "ed25519") {
+    const pair = await generateKeypair("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "der" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    return { publicB64: pair.publicKey.subarray(-32).toString("base64"), privatePem: pair.privateKey };
+  }
   const pair = await generateKeypair("rsa", {
     modulusLength: 2048,
     publicKeyEncoding: { type: "spki", format: "pem" },

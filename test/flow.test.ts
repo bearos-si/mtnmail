@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";
 import { Resolver } from "node:dns/promises";
 import type { FastifyInstance } from "fastify";
@@ -6,7 +7,7 @@ import { loadConfig, type Config } from "../src/config.js";
 import { cleanupBrevoRegistrations, deleteAdminAccount, linkIdentityAdmin, recheckDueDomains, resolveUncertainDelivery, retryAccountDeletions, setDiskReader } from "../src/service.js";
 import { commitReservation, Refusal, reserve } from "../src/quota.js";
 import { createPool, resetDatabase, scoped } from "../src/db.js";
-import { buildApp } from "../src/app.js";
+import { buildApp, buildSuperadmin } from "../src/app.js";
 import { acceptMail } from "../src/gate.js";
 import { applyStripeEvent } from "../src/billing.js";
 import { retainData } from "../src/jobs.js";
@@ -27,6 +28,7 @@ const config: Config = {
   stalwart: null,
   identity: null,
   stripe: null,
+  stripeSandbox: null,
 };
 
 let pool: pg.Pool;
@@ -94,7 +96,7 @@ async function verifiedMailbox(email: string, domain: string, local: string) {
 test("the landing and sign-up pages reflect whether new accounts are open", async () => {
   const landing = await app.inject({ method: "GET", url: "/" });
   assert.match(landing.body, /href="\/users\?view=signup">Create an account/);
-  assert.match(landing.body, /href="\/mtnmail\/">Open an existing mailbox/);
+  assert.match(landing.body, /href="\/mtnmail\/">Webmail/);
   await pool.query("UPDATE platform_settings SET brevo_daily_ceiling = NULL WHERE id = 1");
   const page = await app.inject({ method: "GET", url: "/users?view=signup" });
   assert.equal(page.statusCode, 200);
@@ -135,7 +137,7 @@ test("Stripe test signup opens only on the configured HTTPS test origin", async 
   assert.match(landing.body, /href="\/users\?view=signup">Create an account/);
   const signup = await signupPage();
   assert.match(signup.body, /action="\/users\/session"/);
-  assert.match(signup.body, /Use a Stripe test card/);
+  assert.match(signup.body, /Checkout uses test payments/);
 
   staging.publicSignup = false;
   const blocked = await stagingApp.inject({
@@ -207,7 +209,8 @@ test("the mailbox creation form requires matching passwords", async () => {
   assert.match(mismatch.body, /Passwords must match/);
   assert.match(mismatch.body, /name="passwordConfirmation" type="password" autocomplete="new-password" required/);
   assert.match(mismatch.body, /value="support"/);
-  assert.match(mismatch.body, /aria-describedby="mailbox-hint" required>\s*<ul id="mailbox-hint"[^>]*>\s*<li>Use at least 8 characters\.<\/li>\s*<li>Type the same password in both boxes\.<\/li>/);
+  assert.match(mismatch.body, /aria-describedby="mailbox-hint" required>/);
+  assert.match(mismatch.body, /<ul id="mailbox-hint"[^>]*>\s*<li>Use at least 8 characters\.<\/li>\s*<li>Type the same password in both boxes\.<\/li>/);
   assert.match(mismatch.body, /value="Support team"/);
   assert.doesNotMatch(mismatch.body, /mailbox-secret|different-secret/);
   assert.equal((await pool.query("SELECT id FROM mailboxes WHERE address = $1", ["support@owner.example"])).rowCount, 0);
@@ -333,7 +336,7 @@ test("the first DNS checklist includes the sending records and MX", async () => 
   const domainId = (created.json() as { id: string }).id;
   const page = await app.inject({ method: "GET", url: `/domains/${domainId}`, headers: { cookie: auth.cookie } });
   assert.equal(page.statusCode, 200);
-  assert.match(page.body, /Detecting your DNS provider/);
+  assert.match(page.body, /Looking up your DNS provider/);
   assert.doesNotMatch(page.body, /<summary>Manual<\/summary>/);
   const fragment = await app.inject({ method: "GET", url: `/domains/${domainId}/dns-setup`, headers: { cookie: auth.cookie } });
   assert.equal(fragment.statusCode, 200, fragment.body);
@@ -343,7 +346,7 @@ test("the first DNS checklist includes the sending records and MX", async () => 
   assert.match(fragment.body, /brevo\._domainkey/);
   assert.match(fragment.body, /_dmarc/);
   assert.match(fragment.body, /mx\.mtnmail\.test/);
-  assert.match(fragment.body, /Messages can bounce until the matching mailboxes exist/);
+  assert.match(fragment.body, /Finish creating your mailboxes right after the change to avoid bounced mail/);
   assert.equal(created.json().records.length, 6);
   assert.match(fragment.body, /data-copy="dns-records-text"/);
   assert.match(fragment.body, /Verify DNS records/);
@@ -373,7 +376,7 @@ test("changing the default MX host applies to new domain setups", async () => {
     method: "GET", url: `/domains/${added.json().id}/dns-setup`, headers: { cookie: auth.cookie },
   });
   assert.equal(manual.statusCode, 200, manual.body);
-  assert.match(manual.body, /<td class="kind">MX<\/td><td><code>@<\/code><\/td>\s*<td><code class="record">mx\.mtnemail\.org<\/code><span class="meta">Priority 10<\/span>/);
+  assert.match(manual.body, /<td role="cell" class="kind">MX<\/td><td role="cell"><code>@<\/code><\/td>[\s\S]*?id="dns-value-\d+">mx\.mtnemail\.org<\/code>[\s\S]*?Priority 10/);
 
   const existingPlan = await app.inject({
     method: "GET", url: `/v1/domains/${existing.json().id}`, headers: { cookie: auth.cookie },
@@ -479,6 +482,51 @@ test("API setup publishes MX last and starts Brevo verification only once DNS ma
   assert.equal(mailbox.statusCode, 200, mailbox.body);
 });
 
+test("Dynadot API setup publishes a compact DKIM key for a pending domain", async (t) => {
+  const auth = await signUp("dynadot@example.com");
+  let detect = false;
+  const zone = "dynadot.example";
+  t.mock.method(Resolver.prototype, "resolveNs", async () => detect ? ["ns1.dyna-ns.net", "ns2.dyna-ns.net"] : []);
+  const pending = await json("POST", "/domains", auth.cookie, auth.csrf, { name: zone });
+  assert.equal(pending.statusCode, 200, pending.body);
+  assert.match(pending.body, /k=rsa/);
+  const id = pending.json().id as string;
+  detect = true;
+  const added = await json("POST", "/domains", auth.cookie, auth.csrf, { name: "new-dynadot.example" });
+  assert.match(added.body, /k=ed25519/);
+
+  type Row = { record_type: string; record_value1: string; record_value2?: string; sub_host?: string };
+  let records: Row[] = [];
+  const rowsAt = (host: string, type: string) => records.filter((row) => row.record_type === type &&
+    (row.sub_host ? `${row.sub_host}.${zone}` : zone) === host);
+  t.mock.method(Resolver.prototype, "resolveTxt", async (host: string) => rowsAt(host, "txt").map((row) => [row.record_value1]));
+  t.mock.method(Resolver.prototype, "resolveCname", async (host: string) => rowsAt(host, "cname").map((row) => row.record_value1));
+  t.mock.method(Resolver.prototype, "resolveMx", async (host: string) => rowsAt(host, "mx").map((row) => ({
+    priority: Number(row.record_value2), exchange: row.record_value1,
+  })));
+  t.mock.method(globalThis, "fetch", async (url: string | URL, init: RequestInit) => {
+    assert.equal(String(url), `https://api.dynadot.com/restful/v2/domains/${zone}/records`);
+    assert.ok(new Headers(init.headers).get("x-signature"));
+    if (init.method === "GET") return Response.json({ code: 200, data: { glue_info: {
+      glue_type: "dns", dns_main_list: [], dns_sub_list: [], ttl: "300",
+    } } });
+    assert.equal(init.method, "POST");
+    const written = JSON.parse(String(init.body));
+    records = [...written.dns_main_list, ...written.dns_sub_list];
+    const key = rowsAt(`mtnmail._domainkey.${zone}`, "txt")[0]?.record_value1 ?? "";
+    assert.match(key, /^v=DKIM1; k=ed25519; p=[A-Za-z0-9+/]{43}=$/);
+    assert.ok(records.filter((row) => row.record_type === "txt").every((row) => row.record_value1.length < 255));
+    return Response.json({ code: 200 });
+  });
+
+  const published = await json("POST", `/domains/${id}`, auth.cookie, auth.csrf, {
+    action: "dns-api", provider: "dynadot", token: "fixture-key", secret: "fixture-secret",
+  });
+  assert.equal(published.statusCode, 200, published.body);
+  assert.equal(published.json().state, "verified");
+  assert.equal(records.length, 6);
+});
+
 test("live DNS setup shares one Brevo registration and removes it after the last pending setup expires", async (t) => {
   const first = await signUp("first-brevo@example.com");
   const second = await signUp("second-brevo@example.com");
@@ -536,7 +584,7 @@ test("the account page walks a new admin through setup", async () => {
   const auth = await signUp("new@example.com");
   const page = await app.inject({ method: "GET", url: "/users", headers: { cookie: auth.cookie } });
   assert.equal(page.statusCode, 200, page.body);
-  assert.match(page.body, /<h2>Add your domain<\/h2>/);
+  assert.match(page.body, /<h1>Add your domain<\/h1>/);
   assert.match(page.body, /aria-current="step">\s*<span[^>]+><\/span><span>Domain<\/span>/);
   assert.match(page.body, /name="name".*placeholder="example.com"/);
   assert.doesNotMatch(page.body, /Set up your first mailbox/);
@@ -554,14 +602,18 @@ test("the account page walks a new admin through setup", async () => {
   const status = await app.inject({ method: "GET", url: `/domains/${domainId}/status`, headers: { cookie: auth.cookie, accept: "application/json" } });
   assert.equal((status.json() as { state: string }).state, "verifying");
   const waiting = await app.inject({ method: "GET", url: "/users", headers: { cookie: auth.cookie } });
-  assert.match(waiting.body, /View DNS records/);
-  assert.match(waiting.body, /aria-current="step">\s*<span[^>]+><\/span><span>DNS<\/span>/);
+  assert.match(waiting.body, /Set up DNS for flow.example/);
+  const pendingDomain = await app.inject({ url: `/domains/${domainId}`, headers: { cookie: auth.cookie } });
+  assert.match(pendingDomain.body, /<h1>Connect your domain<\/h1>/);
+  assert.match(pendingDomain.body, /aria-current="step">\s*<span[^>]+><\/span><span>DNS<\/span>/);
 
   const marked = await json("POST", `/domains/${domainId}`, auth.cookie, auth.csrf, { action: "dev-publish" });
   assert.equal((marked.json() as { state: string }).state, "verified", marked.body);
   const afterVerify = await app.inject({ method: "GET", url: "/users", headers: { cookie: auth.cookie } });
-  assert.match(afterVerify.body, /Set up your first mailbox/);
-  assert.match(afterVerify.body, /aria-current="step">\s*<span[^>]+><\/span><span>Mailbox<\/span>/);
+  assert.match(afterVerify.body, /Create mailbox for flow.example/);
+  const createMailbox = await app.inject({ url: `/domains/${domainId}`, headers: { cookie: auth.cookie } });
+  assert.match(createMailbox.body, /<h1>Create your first mailbox<\/h1>/);
+  assert.match(createMailbox.body, /aria-current="step">\s*<span[^>]+><\/span><span>Mailbox<\/span>/);
 
   const mailbox = await json("POST", `/domains/${domainId}`, auth.cookie, auth.csrf, { action: "mailbox", local: "new", password: "mailbox-secret", senderName: "  José, Support  " });
   assert.equal(mailbox.statusCode, 200, mailbox.body);
@@ -592,25 +644,55 @@ test("live DNS verification does not offer the development shortcut", async () =
   }
 });
 
-test("an unverified admin gets verification instructions before the domain form", async () => {
+test("a branded verification email can be resent and confirmed without replacing the admin session", async (t) => {
   const email = "verify@example.com";
   const auth = await signUp(email);
   await pool.query("UPDATE admins SET identity_subject = $2 WHERE email = $1", [email, "identity-verify"]);
   const identityApp = await buildApp(pool, {
     ...config,
+    brevoMode: "live",
+    brevo: { apiKey: "fixture", smtpKey: "fixture", smtpLogin: "fixture", accountEmail: "" },
     identity: { projectId: "mtnmail-test", apiKey: "unused", googleClientId: "test.apps.googleusercontent.com", origins: [], serviceAccount: null },
+  });
+  let link: URL | undefined;
+  const delivery = t.mock.method(globalThis, "fetch", async (url: URL, request: RequestInit) => {
+    assert.equal(url.href, "https://api.brevo.com/v3/smtp/email");
+    const message = JSON.parse(String(request.body));
+    assert.deepEqual(message.sender, { email: "verify@mtnmail.test", name: "MTNMail" });
+    assert.deepEqual(message.to, [{ email }]);
+    link = new URL(message.textContent.split("\n\n")[1]);
+    return Response.json({ messageId: "fixture" }, { status: 201 });
   });
   try {
     const waiting = await identityApp.inject({ url: "/users", headers: { cookie: auth.cookie } });
-    assert.match(waiting.body, /<h2>Verify your email<\/h2>/);
+    assert.match(waiting.body, /<h1>Verify your email<\/h1>/);
     assert.doesNotMatch(waiting.body, /action="\/domains"/);
     const signIn = await identityApp.inject({ url: "/users?view=signin", headers: { cookie: auth.cookie } });
     assert.match(signIn.body, /value="verify@example.com"/);
 
+    const resend = () => identityApp.inject({ url: "/users/verification/resend", method: "POST", headers: { cookie: auth.cookie }, payload: { csrf: auth.csrf } });
+    assert.match((await resend()).headers.location ?? "", /verification=sent/);
+    assert.match((await resend()).headers.location ?? "", /verification=wait/);
+    assert.equal(delivery.mock.callCount(), 1);
+    assert.equal(link?.pathname, "/users/verify");
+    const code = link?.searchParams.get("code");
+    assert.ok(code);
+    const confirmation = await identityApp.inject({ url: `/users/verify?code=${encodeURIComponent(code)}` });
+    assert.equal(confirmation.statusCode, 200);
+    assert.equal(confirmation.headers["referrer-policy"], "no-referrer");
+    assert.match((await identityApp.inject({ url: "/users", headers: { cookie: auth.cookie } })).body, /Verify your email/);
+    const forged = await identityApp.inject({ url: "/users/verify", method: "POST", payload: {
+      code: JSON.stringify({ id: (await pool.query("SELECT id FROM admins WHERE email = $1", [email])).rows[0].id,
+        email, expires: Date.now() + 1000, purpose: "verify-email" }),
+    } });
+    assert.equal(forged.statusCode, 400);
+    const confirmed = await identityApp.inject({ url: "/users/verify", method: "POST", payload: { code } });
+    assert.equal(confirmed.statusCode, 200);
+    assert.match(confirmed.body, /Email verified/);
     await pool.query("UPDATE platform_settings SET brevo_daily_ceiling = NULL WHERE id = 1");
-    await linkIdentityAdmin(pool, { email, sub: "identity-verify", emailVerified: true }, config);
+    await linkIdentityAdmin(pool, { email, sub: "identity-verify", emailVerified: false }, config);
     const verified = await identityApp.inject({ url: "/users", headers: { cookie: auth.cookie } });
-    assert.match(verified.body, /<h2>Add your domain<\/h2>/);
+    assert.match(verified.body, /<h1>Add your domain<\/h1>/);
   } finally {
     await identityApp.close();
   }
@@ -628,14 +710,15 @@ test("Checkout returns to the verified domain before showing the mailbox form", 
   });
   try {
     const waiting = await billingApp.inject({ url: domainPath, headers: { cookie: auth.cookie } });
-    assert.doesNotMatch(waiting.body, /Continue to Checkout/);
+    assert.doesNotMatch(waiting.body, /Start trial in Stripe/);
     const early = await billingApp.inject({
       method: "POST", url: "/admin/checkout", headers: { cookie: auth.cookie }, payload: { domainId, csrf: auth.csrf },
     });
     assert.equal(early.headers.location, domainPath);
     await json("POST", domainPath, auth.cookie, auth.csrf, { action: "dev-publish" });
     const open = await billingApp.inject({ url: domainPath, headers: { cookie: auth.cookie } });
-    assert.match(open.body, /Continue to Checkout/);
+    assert.match(open.body, /Start trial in Stripe/);
+    assert.match(open.body, /Use a promo code/);
     assert.match(open.body, /aria-current="step">\s*<span[^>]+><\/span><span>Billing<\/span>/);
     assert.doesNotMatch(open.body, /Create mailbox<\/button>/);
     const fetchMock = t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
@@ -654,7 +737,7 @@ test("Checkout returns to the verified domain before showing the mailbox form", 
 
     const pending = await billingApp.inject({ url: `${domainPath}?billing=success`, headers: { cookie: auth.cookie } });
     assert.match(pending.body, /Confirming billing setup/);
-    assert.doesNotMatch(pending.body, /Continue to Checkout/);
+    assert.doesNotMatch(pending.body, /Start trial in Stripe/);
     await pool.query(
       `INSERT INTO subscriptions (admin_id, quantity, status, stripe_subscription_id)
        SELECT id, 1, 'trialing', 'sub_test' FROM admins WHERE email = 'billing@example.com'`,
@@ -666,6 +749,121 @@ test("Checkout returns to the verified domain before showing the mailbox form", 
   } finally {
     await billingApp.close();
   }
+});
+
+test("a dated promo code covers a mailbox without adding or removing Stripe seats", async (t) => {
+  const stripeConfig: Config = { ...config, stripe: {
+    secretKey: "sk_test_mock", publishableKey: "pk_test_mock", priceId: "price_mock", webhookSecret: "whsec_mock",
+  } };
+  const [billingApp, superApp] = await Promise.all([buildApp(pool, stripeConfig), buildSuperadmin(pool, "fixture-agent", stripeConfig)]);
+  t.after(async () => { await Promise.all([billingApp.close(), superApp.close()]); });
+  const stripeRequests = t.mock.method(globalThis, "fetch", async (url: string | URL, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, "/v1/subscriptions/sub_promo_test");
+    if (init.method === "GET") return Response.json({ items: { data: [{ id: "seat_item" }] } });
+    assert.equal(init.method, "POST");
+    assert.equal((init.body as URLSearchParams).get("items[0][quantity]"), "2");
+    return Response.json({ id: "sub_promo_test" });
+  });
+  const utcDay = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+  const today = utcDay(0);
+  const login = await superApp.inject({ method: "POST", url: "/login", payload: { password: config.superadminPassword } });
+  const cookie = login.cookies.find((item) => item.name === "mtnmail_super");
+  assert.ok(cookie);
+  const operatorHeaders = { cookie: `mtnmail_super=${cookie.value}` };
+  const dashboard = await superApp.inject({ url: "/", headers: operatorHeaders });
+  const save = (code: string, startsOn: string, endsOn: string, csrf = /name="csrf" value="([^"]+)"/.exec(dashboard.body)![1]) =>
+    superApp.inject({ method: "POST", url: "/promo-codes", headers: operatorHeaders, payload: { code, startsOn, endsOn, csrf } });
+  assert.notEqual((await save("BLOCKED", today, today, "wrong")).statusCode, 302);
+  assert.equal((await save("BADDATE", "2026-02-30", today)).statusCode, 400);
+  assert.equal((await save("FUTURE", utcDay(1), utcDay(2))).headers.location, "/#promo-codes");
+  assert.equal((await save("WELCOME", today, today)).headers.location, "/#promo-codes");
+  assert.equal((await scoped({ admin: "fixture" }, () => pool.query("SELECT code FROM promo_codes"))).rowCount, 0);
+
+  const auth = await signUp("promo@example.com");
+  const created = await json("POST", "/domains", auth.cookie, auth.csrf, { name: "promo.example" });
+  const id = created.json().id as string;
+  const apiHeaders = { cookie: auth.cookie, accept: "application/json", "x-mtnmail-csrf": auth.csrf };
+  const createViaApi = (local: string, promoCode = "") => billingApp.inject({ method: "POST", url: `/v1/domains/${id}/mailboxes`,
+    headers: apiHeaders, payload: { local, promoCode, password: "mailbox-secret" } });
+  assert.equal((await createViaApi("early", "WELCOME")).statusCode, 400);
+  await json("POST", `/domains/${id}`, auth.cookie, auth.csrf, { action: "dev-publish" });
+  assert.equal((await createViaApi("regular")).statusCode, 402);
+  assert.equal((await createViaApi("future", "FUTURE")).statusCode, 400);
+
+  const domainPath = `/domains/${id}`;
+  const billingPage = (url = domainPath, session = auth) => billingApp.inject({ url, headers: { cookie: session.cookie } });
+  const submitForm = (fields: Record<string, string>, session = auth) => billingApp.inject({
+    method: "POST", url: domainPath,
+    headers: { cookie: session.cookie, "content-type": "application/x-www-form-urlencoded" },
+    payload: new URLSearchParams({ csrf: session.csrf, ...fields }).toString(),
+  });
+  const billing = await billingPage();
+  assert.match(billing.body, /href="\?billing=promo">Use a promo code/);
+  assert.doesNotMatch(billing.body, /name="promoCode"|id="mailbox-password"/);
+  assert.match((await billingPage(`${domainPath}?billing=promo`)).body, /name="promoCode"/);
+  const invalid = await submitForm({ action: "verify-promo", promoCode: "FUTURE" });
+  assert.equal(invalid.statusCode, 400);
+  assert.doesNotMatch(invalid.body, /id="mailbox-password"/);
+  const mailbox = { action: "mailbox", local: "sponsored", password: "mailbox-secret", passwordConfirmation: "mailbox-secret" };
+  assert.equal((await submitForm({ ...mailbox, promoCode: "WELCOME" })).statusCode, 402);
+
+  const verified = await submitForm({ action: "verify-promo", promoCode: " welcome " });
+  const readyPath = `${domainPath}?billing=promo-ready`;
+  assert.equal(verified.statusCode, 303, verified.body);
+  assert.equal(verified.headers.location, readyPath);
+  const ready = await billingPage(readyPath);
+  assert.doesNotMatch(ready.body, /name="promoCode"/);
+  assert.match(ready.body, /class="mailbox-passwords"/);
+  assert.match(ready.body, /aria-controls="mailbox-password"/);
+  assert.match(ready.body, /aria-controls="mailbox-confirm-password"/);
+  const promoGrant = /name="promoGrant" value="([^"]+)"/.exec(ready.body)?.[1];
+  assert.ok(promoGrant);
+  const anotherLogin = await billingApp.inject({ method: "POST", url: "/login", headers: { accept: "application/json" },
+    payload: { email: "promo@example.com", password: "correct-horse" } });
+  assert.equal(anotherLogin.statusCode, 200);
+  const anotherCookie = anotherLogin.cookies.find((item) => item.name === "mtnmail_admin");
+  assert.ok(anotherCookie);
+  const anotherSession = { cookie: `mtnmail_admin=${anotherCookie.value}`, csrf: anotherLogin.json().csrf as string };
+  assert.doesNotMatch((await billingPage(readyPath, anotherSession)).body, /id="mailbox-password"/);
+  assert.equal((await submitForm({ ...mailbox, promoGrant }, anotherSession)).statusCode, 400);
+  assert.equal((await submitForm({ ...mailbox, promoGrant, passwordConfirmation: "wrong-password" })).statusCode, 400);
+  assert.match((await billingPage(readyPath)).body, /name="promoGrant"/);
+
+  const promo = await submitForm({ ...mailbox, promoGrant });
+  assert.equal(promo.statusCode, 302, promo.body);
+  assert.match((await billingPage(String(promo.headers.location))).body, /Your promo code covers this mailbox/);
+  assert.equal((await submitForm({ ...mailbox, local: "replay", promoGrant })).statusCode, 400);
+  assert.doesNotMatch((await billingPage(readyPath)).body, /id="mailbox-password"/);
+  assert.equal((await pool.query("SELECT id FROM admins a JOIN subscriptions s ON s.admin_id = a.id WHERE a.email = 'promo@example.com'")).rowCount, 0);
+  assert.equal(stripeRequests.mock.callCount(), 0);
+
+  assert.equal((await submitForm({ action: "verify-promo", promoCode: "WELCOME" })).statusCode, 303);
+  await pool.query("UPDATE mailbox_promo_grants SET expires_at = now() - interval '1 second' WHERE domain_id = $1", [id]);
+  assert.doesNotMatch((await billingPage(readyPath)).body, /id="mailbox-password"/);
+  assert.equal((await save("WELCOME", utcDay(-2), utcDay(-1))).statusCode, 302);
+  assert.equal((await createViaApi("expired", "WELCOME")).statusCode, 400);
+  assert.equal((await reserve(pool, { queueId: "promo-send", mailboxAddress: "sponsored@promo.example", externalRecipients: 1, stripeMode: "test" })).ok, true);
+  const adminId = (await pool.query<{ id: string }>("SELECT id FROM admins WHERE email = 'promo@example.com'")).rows[0]!.id;
+  await pool.query("UPDATE admins SET status = 'suspended' WHERE id = $1", [adminId]);
+  await assert.rejects(reserve(pool, { queueId: "suspended-promo-send", mailboxAddress: "sponsored@promo.example", externalRecipients: 1, stripeMode: "test" }), /paused for this account/);
+  await pool.query("UPDATE admins SET status = 'active' WHERE id = $1", [adminId]);
+
+  await pool.query("INSERT INTO subscriptions (admin_id, quantity, status, stripe_subscription_id) VALUES ($1, 1, 'active', 'sub_promo_test')", [adminId]);
+  const paid = await billingPage();
+  assert.match(paid.body, /id="mailbox-password"/);
+  assert.doesNotMatch(paid.body, /name="promoCode"/);
+  assert.match(paid.body, /\?billing=promo">Billing options/);
+  const paidPromoStep = await billingPage(`${domainPath}?billing=promo`);
+  assert.match(paidPromoStep.body, /name="promoCode"/);
+  assert.doesNotMatch(paidPromoStep.body, /id="mailbox-password"/);
+  assert.equal((await createViaApi("firstpaid")).statusCode, 200);
+  assert.equal(stripeRequests.mock.callCount(), 0);
+  assert.equal((await createViaApi("secondpaid")).statusCode, 200);
+  assert.equal(stripeRequests.mock.callCount(), 2);
+  const sponsored = (await pool.query<{ id: string }>("SELECT id FROM mailboxes WHERE address = 'sponsored@promo.example'")).rows[0]!;
+  assert.equal((await billingApp.inject({ method: "DELETE", url: `/v1/mailboxes/${sponsored.id}`, headers: apiHeaders })).statusCode, 200);
+  assert.equal(stripeRequests.mock.callCount(), 2);
+  assert.equal((await pool.query("SELECT quantity FROM subscriptions WHERE admin_id = $1", [adminId])).rows[0]!.quantity, 2);
 });
 
 test("creating an address returns to the domain page with a share reminder", async () => {
@@ -685,7 +883,7 @@ test("creating an address returns to the domain page with a share reminder", asy
   assert.match(page.body, /Mailbox created/);
   assert.match(page.body, /share this address and the password you chose securely/);
   assert.match(page.body, /id="created-address">remind@remind\.example/);
-  assert.match(page.body, /href="\/mtnmail\/">Open webmail/);
+  assert.match(page.body, /href="\/mtnmail\/\?address=remind%40remind\.example">Open webmail/);
 });
 
 test("the public mailbox link redirects to mailbox sign-in", async () => {
@@ -762,6 +960,90 @@ test("Stripe uses current subscription state, deduplicates events, and preserves
   assert.equal((await pool.query("SELECT status FROM mailboxes WHERE address = $1", [address])).rows[0]?.status, "disabled");
 });
 
+test("the superadmin switches new Checkout sessions while both Stripe environments keep their subscriptions", async (t) => {
+  const email = "switch-billing@example.com";
+  const { auth, domainId } = await verifiedMailbox(email, "switch-billing.example", "a");
+  const owner = (await pool.query<{ id: string }>("SELECT id FROM admins WHERE email = $1", [email])).rows[0]!;
+  const live = { mode: "live", secretKey: "sk_live_switch", priceId: "price_live", webhookSecret: "whsec_live_switch" } as const;
+  const sandbox = { mode: "test", secretKey: "sk_test_switch", priceId: "price_test", webhookSecret: "whsec_test_switch" } as const;
+  const dual: Config = { ...config, stripe: live, stripeSandbox: sandbox };
+  const billingApp = await buildApp(pool, dual);
+  const superApp = await buildSuperadmin(pool, "fixture-agent", dual);
+  t.after(async () => { await billingApp.close(); await superApp.close(); });
+  const checkouts: Array<{ mode: string; idempotencyKey: string | null }> = [];
+  let sandboxReady = false;
+  t.mock.method(globalThis, "fetch", async (url: string, request: RequestInit) => {
+    const path = new URL(url).pathname;
+    const headers = new Headers(request.headers);
+    const stripe = headers.get("authorization") === "Bearer " + live.secretKey ? live : sandbox;
+    assert.equal(headers.get("authorization"), "Bearer " + stripe.secretKey);
+    const mode = stripe.mode;
+    const livemode = mode === "live";
+    if (path === "/v1/prices/" + stripe.priceId) {
+      return Response.json({ livemode, active: livemode || sandboxReady, currency: "usd", unit_amount: 100, recurring: { interval: "month", interval_count: 1 } });
+    }
+    if (path === "/v1/webhook_endpoints") {
+      return Response.json({ data: [{ livemode, status: "enabled", enabled_events: ["*"],
+        url: dual.publicOrigin + (livemode ? "/webhooks/stripe" : "/webhooks/stripe/sandbox") }] });
+    }
+    if (path === "/v1/checkout/sessions") {
+      const params = request.body as URLSearchParams;
+      assert.equal(params.get("line_items[0][price]"), stripe.priceId);
+      checkouts.push({ mode, idempotencyKey: headers.get("idempotency-key") });
+      return Response.json({ url: "https://checkout.stripe.com/pay/" + mode });
+    }
+    assert.equal(path, "/v1/subscriptions/sub_" + mode);
+    return Response.json({ id: "sub_" + mode, customer: "cus_" + mode, status: "active", livemode,
+      metadata: { admin_id: owner.id }, items: { data: [{ quantity: 1, price: { id: stripe.priceId } }] } });
+  });
+
+  const checkout = (stripeMode: "live" | "test") => billingApp.inject({
+    method: "POST", url: "/admin/checkout", headers: { cookie: auth.cookie }, payload: { csrf: auth.csrf, domainId, stripeMode },
+  });
+  assert.equal((await checkout("live")).headers.location, "https://checkout.stripe.com/pay/live");
+  assert.equal((await superApp.inject({ method: "POST", url: "/stripe-mode", payload: { mode: "test" } })).statusCode, 302);
+  const login = await superApp.inject({ method: "POST", url: "/login", payload: { password: config.superadminPassword } });
+  const token = login.cookies.find((cookie) => cookie.name === "mtnmail_super");
+  assert.ok(token);
+  const headers = { cookie: `mtnmail_super=${token.value}` };
+  const dashboard = await superApp.inject({ url: "/", headers });
+  assert.match(dashboard.body, /Current mode <strong>Live/);
+  const csrf = /name="csrf" value="([^"]+)"/.exec(dashboard.body)?.[1];
+  assert.ok(csrf);
+  const switchMode = (mode: string, token = csrf) => superApp.inject({
+    method: "POST", url: "/stripe-mode", headers, payload: { csrf: token, mode },
+  });
+  assert.equal((await switchMode("test", "invalid")).statusCode, 403);
+  assert.equal((await switchMode("test")).statusCode, 503);
+  sandboxReady = true;
+  assert.equal((await switchMode("test")).statusCode, 302);
+  assert.match((await superApp.inject({ url: "/", headers })).body, /Current mode <strong>Sandbox/);
+  assert.match((await checkout("live")).headers.location ?? "", /billing=mode-changed/);
+  assert.equal((await checkout("test")).headers.location, "https://checkout.stripe.com/pay/test");
+  assert.deepEqual(checkouts.map((entry) => entry.mode), ["live", "test"]);
+  assert.notEqual(checkouts[0]!.idempotencyKey, checkouts[1]!.idempotencyKey);
+
+  const webhook = (stripe: typeof live | typeof sandbox, url: string) => {
+    const payload = JSON.stringify({ id: "evt_" + stripe.mode, type: "customer.subscription.created",
+      livemode: stripe.mode === "live", data: { object: { id: "sub_" + stripe.mode } } });
+    const time = Math.floor(Date.now() / 1000);
+    const signature = createHmac("sha256", stripe.webhookSecret).update(`${time}.${payload}`).digest("hex");
+    return billingApp.inject({ method: "POST", url, payload, headers: {
+      "stripe-signature": `t=${time},v1=${signature}`, "content-type": "application/json",
+    } });
+  };
+  assert.equal((await webhook(sandbox, "/webhooks/stripe")).statusCode, 400);
+  assert.equal((await webhook(live, "/webhooks/stripe")).statusCode, 200);
+  assert.equal((await webhook(sandbox, "/webhooks/stripe/sandbox")).statusCode, 200);
+  const subscriptions = await pool.query("SELECT stripe_mode, status FROM subscriptions WHERE admin_id = $1 ORDER BY stripe_mode", [owner.id]);
+  assert.deepEqual(subscriptions.rows, [{ stripe_mode: "live", status: "active" }, { stripe_mode: "test", status: "active" }]);
+  assert.equal((await switchMode("live")).statusCode, 302);
+  await assert.rejects(reserve(pool, { queueId: "sandbox-while-live", mailboxAddress: "a@switch-billing.example", externalRecipients: 0 }), /Sandbox mailboxes/);
+  await pool.query("UPDATE mailboxes SET stripe_mode = 'live' WHERE admin_id = $1", [owner.id]);
+  assert.equal((await switchMode("test")).statusCode, 302);
+  assert.equal((await reserve(pool, { queueId: "live-while-sandbox", mailboxAddress: "a@switch-billing.example", externalRecipients: 0 })).ok, true);
+});
+
 test("account deletion disables access during a provider outage and resumes from its durable job", async (t) => {
   const email = "cleanup@example.com";
   const { auth } = await verifiedMailbox(email, "cleanup.example", "a");
@@ -775,13 +1057,65 @@ test("account deletion disables access during a provider outage and resumes from
   t.mock.method(globalThis, "fetch", async () => new Response(null, { status: healthy ? 204 : 503 }));
   await assert.rejects(deleteAdminAccount(pool, adminId, "Test cleanup", live), /Cleanup will retry/);
   const closed = await app.inject({ url: "/users", headers: { cookie: auth.cookie } });
-  assert.match(closed.body, /Sign in to your account/);
+  assert.match(closed.body, /Sign in to MTNMail/);
   const job = (await pool.query("SELECT stage, attempts FROM account_deletions WHERE admin_id = $1", [adminId])).rows[0];
   assert.deepEqual(job, { stage: "brevo", attempts: 1 });
   await pool.query("UPDATE account_deletions SET next_attempt_at = now() WHERE admin_id = $1", [adminId]);
   healthy = true;
   await retryAccountDeletions(pool, live);
   assert.equal((await pool.query("SELECT id FROM admins WHERE id = $1", [adminId])).rowCount, 0);
+});
+
+test("superadmin stays signed in while a sandbox account waits for its cleanup key", async (t) => {
+  const email = "sandbox-cleanup@example.com";
+  await verifiedMailbox(email, "sandbox-cleanup.example", "a");
+  const adminId = (await pool.query<{ id: string }>("SELECT id FROM admins WHERE email = $1", [email])).rows[0]!.id;
+  await pool.query(
+    "UPDATE subscriptions SET stripe_customer_id = 'cus_sandbox', stripe_subscription_id = 'sub_sandbox' WHERE admin_id = $1",
+    [adminId],
+  );
+  const live: Config = {
+    ...config,
+    stripe: { mode: "live", secretKey: "sk_live_mock", publishableKey: "pk_live_mock", priceId: "price_mock", webhookSecret: "whsec_mock" },
+    stripeTestCleanupSecretKey: undefined,
+  };
+  const calls: string[] = [];
+  let deleted = false;
+  t.mock.method(globalThis, "fetch", async (url: string, request: RequestInit) => {
+    assert.equal(url, "https://api.stripe.com/v1/customers/cus_sandbox");
+    assert.equal(new Headers(request.headers).get("authorization"), "Bearer rk_test_cleanup");
+    calls.push(request.method!);
+    if (request.method === "DELETE") deleted = true;
+    return Response.json({ id: "cus_sandbox", deleted });
+  });
+  const superApp = await buildSuperadmin(pool, "fixture-agent", live);
+  t.after(() => superApp.close());
+  const login = await superApp.inject({
+    method: "POST", url: "/login", payload: { password: config.superadminPassword },
+  });
+  const token = login.cookies.find((cookie) => cookie.name === "mtnmail_super");
+  assert.ok(token);
+  const headers = { cookie: `mtnmail_super=${token.value}` };
+  const dashboard = await superApp.inject({ url: "/", headers });
+  const csrf = /name="csrf" value="([^"]+)"/.exec(dashboard.body)?.[1];
+  assert.ok(csrf);
+  const response = await superApp.inject({
+    method: "POST", url: `/admins/${adminId}/delete`, headers, payload: { csrf, reason: "Test cleanup after going live" },
+  });
+  assert.equal(response.statusCode, 503, response.body);
+  assert.match(response.body, /Cleanup will retry when a Stripe sandbox key is configured/);
+  assert.match(response.body, /Deletion pending/);
+  assert.match(response.body, /action="\/logout"/);
+  assert.doesNotMatch(response.body, /action="\/login"/);
+  assert.doesNotMatch(response.body, new RegExp(`action="/admins/${adminId}/delete"`));
+  assert.equal((await pool.query("SELECT stage FROM account_deletions WHERE admin_id = $1", [adminId])).rows[0]?.stage, "billing");
+  assert.deepEqual(calls, []);
+
+  await pool.query("UPDATE account_deletions SET next_attempt_at = now() WHERE admin_id = $1", [adminId]);
+  await retryAccountDeletions(pool, { ...live, stripeTestCleanupSecretKey: "rk_test_cleanup" });
+  assert.deepEqual(calls, ["GET", "DELETE"]);
+  assert.equal((await pool.query("SELECT id FROM admins WHERE id = $1", [adminId])).rowCount, 0);
+  assert.equal((await pool.query("SELECT admin_id FROM account_deletions WHERE admin_id = $1", [adminId])).rowCount, 0);
 });
 
 test("retention purges expired mailbox mail and calendar items without a restart", async () => {

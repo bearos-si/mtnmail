@@ -1,0 +1,42 @@
+diff --git a/crates/common/src/config/groupware.rs b/crates/common/src/config/groupware.rs
+index 8a0acf70..6fdc01f3 100644
+--- a/crates/common/src/config/groupware.rs
++++ b/crates/common/src/config/groupware.rs
+@@ -92,6 +92,18 @@ impl GroupwareConfig {
+         let share = bp.setting_infallible::<Sharing>().await;
+         let dr = bp.setting_infallible::<DataRetention>().await;
+         let system = bp.setting_infallible::<SystemSettings>().await;
++        let calendar_template = std::env::var_os("MTNMAIL_CALENDAR_TEMPLATE_PATH").and_then(|path| {
++            match std::fs::read_to_string(path)
++                .map_err(|err| err.to_string())
++                .and_then(|html| Template::parse(&html))
++            {
++                Ok(template) => Some(template),
++                Err(err) => {
++                    eprintln!("Could not load the MTNMail calendar template: {err}");
++                    None
++                }
++            }
++        });
+ 
+         GroupwareConfig {
+             max_request_size: dav.request_max_size as usize,
+@@ -144,11 +156,13 @@ impl GroupwareConfig {
+             max_shares_per_item: share.max_shares as usize,
+             allow_directory_query: share.allow_directory_queries,
+             itip_http_rsvp_expiration: sched.http_rsvp_link_expiry.into_inner().as_secs(),
+-            itip_template: Template::parse(include_str!(concat!(
+-                env!("CARGO_MANIFEST_DIR"),
+-                "/../../resources/html-templates/calendar-invite.html.min"
+-            )))
+-            .expect("Failed to parse calendar template"),
++            itip_template: calendar_template.unwrap_or_else(|| {
++                Template::parse(include_str!(concat!(
++                    env!("CARGO_MANIFEST_DIR"),
++                    "/../../resources/html-templates/calendar-invite.html.min"
++                )))
++                .expect("Failed to parse calendar template")
++            }),
+         }
+     }
+ }

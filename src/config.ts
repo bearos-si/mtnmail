@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { isIP } from "node:net";
 import { resolve } from "node:path";
 
 export type StalwartConfig = {
@@ -35,18 +36,21 @@ export type IdentityConfig = {
   serviceAccount: IdentityServiceAccount | null;
 };
 
+export type StripeMode = "test" | "live";
+
 export type StripeConfig = {
   secretKey: string;
-  publishableKey: string;
+  publishableKey?: string;
   webhookSecret: string;
   priceId: string;
-  mode?: "test" | "live";
+  mode?: StripeMode;
 };
 
 export type Config = {
   databaseUrl: string;
   platformDomain: string;
   publicOrigin: string;
+  dnsEgressIp?: string;
   devTools: boolean;
   publicSignup?: boolean;
   testSignupOrigin?: string;
@@ -62,6 +66,8 @@ export type Config = {
   gateSecret?: string;
   identity: IdentityConfig | null;
   stripe: StripeConfig | null;
+  stripeSandbox?: StripeConfig | null;
+  stripeTestCleanupSecretKey?: string;
   dataKey: Buffer;
 };
 
@@ -111,12 +117,19 @@ export function loadConfig(): Config {
   }
   const platformDomain = (process.env.MTNMAIL_PLATFORM_DOMAIN ?? "mtnmail.test").toLowerCase();
   const publicOrigin = (process.env.MTNMAIL_PUBLIC_ORIGIN ?? `https://app.${platformDomain}`).replace(/\/$/, "");
+  const dnsEgressIp = process.env.MTNMAIL_DNS_EGRESS_IP?.trim() || undefined;
+  if (dnsEgressIp && !isIP(dnsEgressIp)) throw new Error("MTNMAIL_DNS_EGRESS_IP must be an IP address.");
   const gateSecret = process.env.MTNMAIL_GATE_SECRET || undefined;
   if (gateSecret && !/^[A-Za-z0-9_-]{32,128}$/.test(gateSecret)) throw new Error("MTNMAIL_GATE_SECRET must be a random base64url string of at least 32 characters.");
+  const stripeTestCleanupSecretKey = process.env.MTNMAIL_STRIPE_TEST_CLEANUP_SECRET_KEY?.trim() || undefined;
+  if (stripeTestCleanupSecretKey && !/^(sk|rk)_test_[A-Za-z0-9_]+$/.test(stripeTestCleanupSecretKey)) {
+    throw new Error("MTNMAIL_STRIPE_TEST_CLEANUP_SECRET_KEY must be a Stripe sandbox secret key.");
+  }
   return {
     databaseUrl,
     platformDomain,
     publicOrigin,
+    dnsEgressIp,
     devTools: process.env.MTNMAIL_DEV_TOOLS === "1",
     publicSignup: process.env.MTNMAIL_PUBLIC_SIGNUP === undefined ? undefined : process.env.MTNMAIL_PUBLIC_SIGNUP === "1",
     testSignupOrigin: process.env.MTNMAIL_TEST_SIGNUP_ORIGIN,
@@ -132,14 +145,23 @@ export function loadConfig(): Config {
     gateSecret,
     identity: readIdentity(),
     stripe: readStripe(),
+    stripeSandbox: readStripeSandbox(),
+    stripeTestCleanupSecretKey,
     dataKey: readDataKey(),
   };
 }
 
-export function signupStripeMode(config: Config): "test" | "live" {
-  return config.publicOrigin.startsWith("https:") && config.testSignupOrigin === config.publicOrigin
-    ? "test"
-    : "live";
+export function sandboxSignupAllowed(config: Config): boolean {
+  return config.publicOrigin.startsWith("https:") && config.testSignupOrigin === config.publicOrigin;
+}
+
+export function stripeProfile(config: Config, mode: StripeMode | null): StripeConfig | null {
+  if (config.stripe && mode === (config.stripe.mode ?? "test")) return config.stripe;
+  return mode === "test" ? config.stripeSandbox ?? null : null;
+}
+
+export function stripeWebhookPath(config: Config, mode: StripeMode): string {
+  return mode === "test" && config.stripeSandbox ? "/webhooks/stripe/sandbox" : "/webhooks/stripe";
 }
 
 function readIdentity(): IdentityConfig | null {
@@ -199,6 +221,19 @@ function readStripe(): StripeConfig | null {
   if (!secretKey.startsWith(`sk_${mode}_`) || !publishableKey.startsWith(`pk_${mode}_`)) throw new Error("Stripe keys must match MTNMAIL_STRIPE_MODE.");
   if (!priceId.startsWith("price_") || !webhookSecret.startsWith("whsec_")) throw new Error("Invalid Stripe price or webhook secret.");
   return { secretKey, publishableKey, priceId, webhookSecret, mode };
+}
+
+function readStripeSandbox(): StripeConfig | null {
+  const secretKey = process.env.MTNMAIL_STRIPE_TEST_SECRET_KEY?.trim();
+  const priceId = process.env.MTNMAIL_STRIPE_TEST_PRICE_ID?.trim();
+  const webhookSecret = process.env.MTNMAIL_STRIPE_TEST_WEBHOOK_SECRET?.trim();
+  if (!secretKey && !priceId && !webhookSecret) return null;
+  if (!secretKey || !/^(sk|rk)_test_[A-Za-z0-9_]+$/.test(secretKey) || !priceId?.startsWith("price_") || !webhookSecret?.startsWith("whsec_")) {
+    throw new Error("Configure a sandbox secret key, price, and webhook secret together.");
+  }
+  if (process.env.MTNMAIL_STRIPE_MODE !== "live") throw new Error("Configure live Stripe as the default when adding a sandbox profile.");
+  if (webhookSecret === process.env.MTNMAIL_STRIPE_WEBHOOK_SECRET) throw new Error("Stripe environments require different webhook secrets.");
+  return { secretKey, priceId, webhookSecret, mode: "test" };
 }
 
 function readDataKey(): Buffer {

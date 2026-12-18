@@ -5,18 +5,22 @@ import {
   MAILBOX_QUOTA_BYTES,
   MAX_DOMAINS,
   MAX_MAILBOXES_PER_DOMAIN,
-  signupStripeMode,
+  sandboxSignupAllowed,
+  stripeProfile,
   TRIAL_DAYS,
   type Config,
+  type StripeConfig,
+  type StripeMode,
 } from "./config.js";
 import { BillingError, changeSeatQuantity, deleteStripeAccount } from "./billing.js";
 import { createIdentityClient, IdentityError } from "./identity.js";
-import { dkimKeypair, hashPassword, openSecret, randomToken, sealSecret, sha256, verifyPassword } from "./crypto.js";
+import { dkimAlgorithm, dkimKeypair, hashPassword, openSecret, randomToken, sealSecret, sha256, verifyPassword } from "./crypto.js";
 import { asSystem, scoped, type Db } from "./db.js";
 import { detectDnsProvider, lookupNameservers, providerLabel, publicResolver, publicVerificationResolvers, publishDnsRecords, type DnsCredential, type DnsUpdateProgress } from "./dns-provider.js";
 import { dnsPlan, fakeBrevoRecords, mergeSpf, normalizeDomain, normalizeEmail, normalizeLocalPart, type DnsRecord } from "./records.js";
 import { authenticateSenderDomain, BrevoFailure, deleteSenderDomain, registerSenderDomain } from "./brevo.js";
 import { destroyDomain, destroyMailbox, disableStalwartMailbox, ensureDomain, ensureMailbox, listDomainNames, replaceDefaultSenderName, setMailboxSecret, StalwartFailure, verifyMailboxPassword } from "./stalwart.js";
+import { stripeReady } from "./launch.js";
 
 function mailError(error: unknown): never {
   if (error instanceof StalwartFailure) throw new AppError(error.status, error.message);
@@ -48,6 +52,7 @@ export type DomainRow = {
   dns_observed: string;
   dns_verified: boolean;
   dns_api_published_at: Date | null;
+  dns_record_checks: boolean[];
 };
 
 export function publicDnsObservation(observed: string): string {
@@ -66,10 +71,11 @@ type Settings = {
   circuit_open: boolean;
   brevo_daily_ceiling: number | null;
   webhook_secret: string;
+  stripe_mode: StripeMode | null;
 };
 
 async function settings(db: Db): Promise<Settings> {
-  const result = await db.query<Settings>("SELECT platform_domain, disk_bytes, circuit_open, brevo_daily_ceiling, webhook_secret FROM platform_settings WHERE id = 1");
+  const result = await db.query<Settings>("SELECT platform_domain, disk_bytes, circuit_open, brevo_daily_ceiling, webhook_secret, stripe_mode FROM platform_settings WHERE id = 1");
   const row = result.rows[0];
   if (!row) throw new AppError(500, "Platform settings are missing.");
   return row;
@@ -79,13 +85,48 @@ export async function platform(db: Db): Promise<Settings> {
   return settings(db);
 }
 
-export async function signupIsOpen(db: Db, config: Config): Promise<boolean> {
+export async function selectedStripeMode(db: Db, config: Config): Promise<StripeMode | null> {
+  const result = await db.query<{ stripe_mode: StripeMode | null }>("SELECT stripe_mode FROM platform_settings WHERE id = 1");
+  return result.rows[0]?.stripe_mode ?? (config.stripe ? config.stripe.mode ?? "test" : null);
+}
+
+export async function activeStripe(db: Db, config: Config): Promise<StripeConfig | null> {
+  const mode = await selectedStripeMode(db, config);
+  const profile = stripeProfile(config, mode);
+  if (mode && !profile) throw new AppError(503, "The selected Stripe environment is unavailable.");
+  return profile;
+}
+
+export async function setStripeMode(db: pg.Pool, config: Config, mode: string | undefined): Promise<void> {
+  if (mode !== "live" && mode !== "test") throw new AppError(400, "Choose Live or Sandbox.");
+  const stripe = stripeProfile(config, mode);
+  if (!stripe) throw new AppError(409, "Set up that Stripe environment on the server first.");
+  if (!(await stripeReady(config, stripe).catch(() => false))) {
+    throw new AppError(503, "Stripe could not verify the selected environment’s price and webhook.");
+  }
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const changed = await client.query("UPDATE platform_settings SET stripe_mode = $1 WHERE id = 1 AND stripe_mode IS DISTINCT FROM $1", [mode]);
+    if (changed.rowCount) await audit(client, "superadmin", "platform.stripe_mode", "1", mode === "live" ? "Live" : "Sandbox");
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function signupIsOpen(db: Db, config: Config, stripe?: StripeConfig | null): Promise<boolean> {
   if (config.publicSignup === false) return false;
   if (config.brevoMode === "fake" && !config.devTools) return false;
-  if (config.brevoMode === "live" && (
-    !config.publicSignup || config.devTools || config.stripe?.mode !== signupStripeMode(config) ||
-    !config.stalwart || !config.gateSecret || !config.identity?.serviceAccount || !config.publicOrigin.startsWith("https:")
-  )) return false;
+  if (config.brevoMode === "live") {
+    if (!config.publicSignup || config.devTools || !config.stalwart || !config.gateSecret ||
+        !config.identity?.serviceAccount || !config.publicOrigin.startsWith("https:")) return false;
+    const mode = stripe === undefined ? await selectedStripeMode(db, config) : stripe?.mode ?? (stripe ? "test" : null);
+    if (!stripeProfile(config, mode) || (mode === "test" && !sandboxSignupAllowed(config))) return false;
+  }
   const { rows } = await db.query<{ brevo_daily_ceiling: number | null }>(
     "SELECT brevo_daily_ceiling FROM platform_settings WHERE id = 1",
   );
@@ -189,8 +230,9 @@ export async function linkIdentityAdmin(
   const email = normalizeEmail(claim.email);
   if (!email) throw new AppError(400, "Enter a valid email address.");
   const linked = await db.query<{ id: string; email: string }>(
-    "UPDATE admins SET email_verified = $2 WHERE identity_subject = $1 AND status <> 'disabled' RETURNING id, email",
-    [claim.sub, claim.emailVerified],
+    `UPDATE admins SET email_verified = email_verified OR ($2 AND email = $3)
+     WHERE identity_subject = $1 AND status <> 'disabled' RETURNING id, email`,
+    [claim.sub, claim.emailVerified, email],
   );
   if (linked.rows[0]) return linked.rows[0];
 
@@ -231,7 +273,8 @@ export async function createDomain(db: pg.Pool, adminId: string, rawName: string
     [name, adminId],
   ));
   if (ownedElsewhere.rowCount) throw new AppError(400, "This domain is already registered.");
-  const keys = await dkimKeypair();
+  const provider = detectDnsProvider(await lookupNameservers(name));
+  const keys = await dkimKeypair(provider === "dynadot" ? "ed25519" : "rsa");
   const client = await db.connect();
   let domain: DomainRow;
   try {
@@ -252,7 +295,7 @@ export async function createDomain(db: pg.Pool, adminId: string, rawName: string
     const inserted = await client.query<DomainRow>(
       `INSERT INTO domains (admin_id, name, state, dkim_public, dkim_private_pem, mx_host)
        VALUES ($1, $2, 'verifying', $3, $4, (SELECT 'mx.' || platform_domain FROM platform_settings WHERE id = 1))
-       RETURNING id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at`,
+       RETURNING id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at, dns_record_checks`,
       [adminId, name, keys.publicB64, sealSecret(config.dataKey, keys.privatePem)],
     );
     domain = inserted.rows[0]!;
@@ -274,7 +317,7 @@ export async function createDomain(db: pg.Pool, adminId: string, rawName: string
 
 export async function listDomains(db: Db, adminId: string): Promise<DomainRow[]> {
   const result = await db.query<DomainRow>(
-    `SELECT id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at
+    `SELECT id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at, dns_record_checks
      FROM domains WHERE admin_id = $1 AND state <> 'removed' ORDER BY created_at`,
     [adminId],
   );
@@ -283,7 +326,7 @@ export async function listDomains(db: Db, adminId: string): Promise<DomainRow[]>
 
 export async function getDomain(db: Db, adminId: string, domainId: string): Promise<DomainRow> {
   const result = await db.query<DomainRow>(
-    `SELECT id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at
+    `SELECT id, admin_id, name, state, brevo_authenticated, brevo_verified, dev_dns_ok, dkim_public, mx_host, brevo_records, dns_observed, ownership_verified_at, dns_verified, dns_api_published_at, dns_record_checks
      FROM domains WHERE id = $1 AND admin_id = $2 AND state <> 'removed'`,
     [domainId, adminId],
   );
@@ -367,6 +410,31 @@ export async function recordsFor(db: Db, domain: DomainRow): Promise<DnsRecord[]
   return plan;
 }
 
+async function prepareDynadotRecords(db: pg.Pool, domain: DomainRow, config: Config): Promise<DnsRecord[]> {
+  const keys = await dkimKeypair("ed25519");
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`brevo-domain:${domain.name}`]);
+    // Only change keys before the domain's ownership has been verified.
+    await client.query(
+      `UPDATE domains SET dkim_public = $2, dkim_private_pem = $3
+       WHERE id = $1 AND state = 'verifying' AND ownership_verified_at IS NULL AND dkim_public = $4`,
+      [domain.id, keys.publicB64, sealSecret(config.dataKey, keys.privatePem), domain.dkim_public],
+    );
+    const updated = await getDomain(client, domain.admin_id, domain.id);
+    if (updated.state === "removing") throw new AppError(409, "This domain is being removed.");
+    const records = await requiredDnsRecords(client, updated);
+    await client.query("COMMIT");
+    return records;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function connectDomainDns(
   db: pg.Pool, adminId: string, domainId: string, config: Config, credential: DnsCredential,
   onProgress?: (progress: DnsUpdateProgress) => void,
@@ -375,7 +443,7 @@ export async function connectDomainDns(
   const nameservers = await lookupNameservers(domain.name);
   const detected = detectDnsProvider(nameservers);
   if (!detected) {
-    throw new AppError(400, "Automatic DNS is available for Name.com, Hostinger, and GoDaddy. Add the records yourself for this host.");
+    throw new AppError(400, "Automatic DNS is available for Name.com, Hostinger, GoDaddy, and Dynadot. Use Manual setup for this host.");
   }
   if (credential.provider !== detected) {
     throw new AppError(400, `These nameservers belong to ${providerLabel(detected)}.`);
@@ -383,12 +451,15 @@ export async function connectDomainDns(
   if (domain.state === "removing") throw new AppError(409, "This domain is being removed.");
   const records = await requiredDnsRecords(db, domain);
   if (!records.length) throw new AppError(503, "We’re still preparing your DNS records. Try again in a moment.");
+  const needsCompactKey = detected === "dynadot" && !domain.ownership_verified_at && dkimAlgorithm(domain.dkim_public) === "rsa";
   try {
     await publishDnsRecords({
-      zone: domain.name, credential, records,
+      zone: domain.name, credential,
+      records: needsCompactKey ? () => prepareDynadotRecords(db, domain, config) : records,
       onProgress: (completed, total) => onProgress?.({ stage: "publishing", completed, total }),
     });
   } catch (error) {
+    if (error instanceof AppError) throw error;
     const message = error instanceof Error ? error.message : "The DNS provider rejected the record update.";
     throw new AppError(502, message);
   }
@@ -444,14 +515,14 @@ export async function recheckDomain(
 
 async function verifyPublishedDomain(db: Db, domain: DomainRow, config: Config, onDnsVerified?: () => void): Promise<DomainRow> {
   const simulated = canSimulateDns(config) && domain.dev_dns_ok;
-  const result = simulated ? { ok: true, observed: "Development switch: DNS treated as published." }
+  const result = simulated ? { ok: true, observed: "Development switch: DNS treated as published.", matches: [] }
     : await lookupPublished(domain, await requiredDnsRecords(db, domain));
   if (!result.ok) {
     await db.query(
       `UPDATE domains SET dns_verified = false, dns_observed = $2, state = 'verifying',
-         brevo_authenticated = false, brevo_verified = false, checked_at = now()
+         brevo_authenticated = false, brevo_verified = false, checked_at = now(), dns_record_checks = $3::jsonb
        WHERE id = $1 AND state IN ('verifying', 'verified')`,
-      [domain.id, result.observed],
+      [domain.id, result.observed, JSON.stringify(result.matches)],
     );
     return getDomain(db, domain.admin_id, domain.id);
   }
@@ -470,9 +541,9 @@ async function verifyPublishedDomain(db: Db, domain: DomainRow, config: Config, 
     }
   }
   const updated = await db.query(
-    `UPDATE domains SET dns_verified = true, dns_observed = 'DNS records verified. Checking email sending authentication…', checked_at = now()
+    `UPDATE domains SET dns_verified = true, dns_observed = 'DNS records verified. Checking email sending authentication…', checked_at = now(), dns_record_checks = $2::jsonb
      WHERE id = $1 AND state IN ('verifying', 'verified')`,
-    [domain.id],
+    [domain.id, JSON.stringify(result.matches)],
   );
   if (!updated.rowCount) throw new AppError(409, "This domain is being removed.");
   onDnsVerified?.();
@@ -509,14 +580,18 @@ async function verifyPublishedDomain(db: Db, domain: DomainRow, config: Config, 
   return getDomain(db, domain.admin_id, domain.id);
 }
 
-async function lookupPublished(domain: DomainRow, plan: DnsRecord[]): Promise<{ ok: boolean; observed: string }> {
+async function lookupPublished(domain: DomainRow, plan: DnsRecord[]): Promise<{ ok: boolean; observed: string; matches: boolean[] }> {
   const checks = publicVerificationResolvers().map((dns) => missingDnsRecords(dns, domain, plan));
   const first = await Promise.race(checks);
-  const missing = first.length === 0 ? first : (await Promise.all(checks))
-    .reduce((best, current) => current.length < best.length ? current : best, first);
-  return missing.length
-    ? { ok: false, observed: `Still waiting for ${missing.join(", ")} to match. Check the values at your DNS provider.` }
-    : { ok: true, observed: "All required DNS records are published." };
+  const best = first.every((value) => !value) ? first : (await Promise.all(checks))
+    .reduce((current, candidate) => candidate.filter(Boolean).length < current.filter(Boolean).length ? candidate : current, first);
+  const missing = best.filter(Boolean);
+  return {
+    ok: missing.length === 0,
+    observed: missing.length ? `Still waiting for ${missing.join(", ")}. Compare the pending records below with your DNS provider.`
+      : "All required DNS records are published.",
+    matches: best.map((value) => !value),
+  };
 }
 
 async function missingDnsRecords(dns: Resolver, domain: DomainRow, plan: DnsRecord[]): Promise<string[]> {
@@ -551,7 +626,100 @@ async function missingDnsRecords(dns: Resolver, domain: DomainRow, plan: DnsReco
     const normalize = (value: string) => record.host.includes("._domainkey.") ? value.replace(/\s/g, "") : value.trim();
     return values.some((value) => normalize(value) === normalize(record.value)) ? "" : label;
   }));
-  return checks.filter(Boolean);
+  return checks;
+}
+
+export type PromoCodeView = { code: string; starts_on: string; ends_on: string; status: "Scheduled" | "Active" | "Expired" };
+
+function normalizePromoCode(value: string): string | null {
+  const trimmed = value.trim();
+  return /^[A-Za-z0-9_-]{1,64}$/.test(trimmed) ? trimmed.toUpperCase() : null;
+}
+
+function validPromoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000")) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+export async function savePromoCode(db: pg.Pool, value: string, startsOn: string, endsOn: string): Promise<void> {
+  const code = normalizePromoCode(value);
+  if (!code) throw new AppError(400, "Use up to 64 letters, numbers, hyphens, or underscores for the promo code.");
+  if (!validPromoDate(startsOn) || !validPromoDate(endsOn) || endsOn < startsOn) {
+    throw new AppError(400, "Enter a valid start date and a last day on or after it.");
+  }
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('mtnmail-capacity'))");
+    const saved = await client.query<{ id: string }>(
+      `INSERT INTO promo_codes (code, starts_on, ends_on) VALUES ($1, $2, $3)
+       ON CONFLICT (code) DO UPDATE SET starts_on = EXCLUDED.starts_on, ends_on = EXCLUDED.ends_on
+       RETURNING id`,
+      [code, startsOn, endsOn],
+    );
+    await audit(client, "superadmin", "promo.save", saved.rows[0]!.id, `${startsOn} to ${endsOn} UTC`);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function redeemablePromoId(client: pg.PoolClient, value: string): Promise<string | null> {
+  if (!value.trim()) return null;
+  const code = normalizePromoCode(value);
+  const invalid = new AppError(400, "That promo code is invalid or unavailable. Check it and try again.");
+  if (!code) throw invalid;
+  await client.query("SELECT set_config('mtnmail.promo_code', $1, true)", [code]);
+  const found = await client.query<{ id: string }>(
+    `SELECT id FROM promo_codes WHERE code = $1
+       AND (statement_timestamp() AT TIME ZONE 'UTC')::date BETWEEN starts_on AND ends_on`,
+    [code],
+  );
+  const id = found.rows[0]?.id;
+  if (!id) throw invalid;
+  return id;
+}
+
+type MailboxPromoGrant = { id: string; sessionHash: string };
+
+export async function verifyMailboxPromo(db: pg.Pool, adminId: string, domainId: string, sessionHash: string, value: string): Promise<void> {
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const domain = await getDomain(client, adminId, domainId);
+    if (domain.state !== "verified") throw new AppError(400, "Verify your domain before applying a promo code.");
+    const code = normalizePromoCode(value);
+    if (!code) throw new AppError(400, "Enter a valid promo code.");
+    await redeemablePromoId(client, code);
+    await client.query(
+      `INSERT INTO mailbox_promo_grants (session_hash, admin_id, domain_id, code, expires_at)
+       VALUES ($1, $2, $3, $4, now() + interval '30 minutes')
+       ON CONFLICT (session_hash, domain_id) DO UPDATE
+       SET id = gen_random_uuid(), code = EXCLUDED.code, expires_at = EXCLUDED.expires_at`,
+      [sessionHash, adminId, domainId, code],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function mailboxPromoGrantId(db: Db, adminId: string, domainId: string, sessionHash: string): Promise<string | undefined> {
+  // The dates are read only for the code already approved for this account, domain, and browser session.
+  const result = await asSystem(() => db.query<{ id: string }>(
+    `SELECT g.id FROM mailbox_promo_grants g JOIN promo_codes p ON p.code = g.code
+     WHERE g.session_hash = $1 AND g.admin_id = $2 AND g.domain_id = $3 AND g.expires_at > now()
+       AND (statement_timestamp() AT TIME ZONE 'UTC')::date BETWEEN p.starts_on AND p.ends_on`,
+    [sessionHash, adminId, domainId],
+  ));
+  return result.rows[0]?.id;
 }
 
 export type MailboxView = {
@@ -561,18 +729,19 @@ export type MailboxView = {
   status: string;
   api_access: string;
   disk_quota_bytes: string;
+  promo_applied: boolean;
 };
 
 export async function listMailboxes(db: Db, adminId: string, domainId: string): Promise<MailboxView[]> {
   const result = await db.query<MailboxView>(
-    `SELECT id, address, sender_name, status, api_access, disk_quota_bytes::text
+    `SELECT id, address, sender_name, status, api_access, disk_quota_bytes::text, promo_code_id IS NOT NULL AS promo_applied
      FROM mailboxes WHERE admin_id = $1 AND domain_id = $2 AND status <> 'deleted' ORDER BY address`,
     [adminId, domainId],
   );
   return result.rows;
 }
 
-export async function createMailbox(db: pg.Pool, adminId: string, domainId: string, localRaw: string, password: string, config: Config, senderNameRaw = ""): Promise<MailboxView> {
+export async function createMailbox(db: pg.Pool, adminId: string, domainId: string, localRaw: string, password: string, config: Config, senderNameRaw = "", promo: string | MailboxPromoGrant = "", expectedStripeMode?: string): Promise<MailboxView> {
   const local = normalizeLocalPart(localRaw);
   if (!local) throw new AppError(400, "Use a mailbox name of letters and numbers. postmaster, abuse, dmarc, and noreply are reserved.");
   if (password.length < 8) throw new AppError(400, "Use a mailbox password of at least 8 characters.");
@@ -596,12 +765,31 @@ export async function createMailbox(db: pg.Pool, adminId: string, domainId: stri
     if ((count.rows[0]?.n ?? 0) >= MAX_MAILBOXES_PER_DOMAIN) {
       throw new AppError(400, "This domain already has 20 addresses.");
     }
-    const sub = await client.query<{ quantity: number; status: string; stripe_subscription_id: string | null; stripe_mode: string }>(
-      "SELECT quantity, status, stripe_subscription_id, stripe_mode FROM subscriptions WHERE admin_id = $1 FOR UPDATE",
-      [adminId],
+    let promoCode: string;
+    if (typeof promo === "string") {
+      promoCode = promo;
+    } else {
+      // Consume inside the mailbox transaction so a failed create can be retried safely.
+      const grant = await client.query<{ code: string }>(
+        `DELETE FROM mailbox_promo_grants WHERE session_hash = $1 AND admin_id = $2 AND domain_id = $3
+           AND id::text = $4 AND expires_at > now() RETURNING code`,
+        [promo.sessionHash, adminId, domainId, promo.id],
+      );
+      if (!grant.rows[0]) throw new AppError(400, "This promo approval expired or was already used. Verify your code again.");
+      promoCode = grant.rows[0].code;
+    }
+    const promoId = await redeemablePromoId(client, promoCode);
+    const stripe = promoId ? null : await activeStripe(client, config);
+    const stripeMode = stripe?.mode ?? "test";
+    if (stripe && expectedStripeMode !== undefined && expectedStripeMode !== stripeMode) {
+      throw new AppError(409, "The billing environment changed. Review it before creating the mailbox.");
+    }
+    const sub = promoId ? null : await client.query<{ quantity: number; status: string; stripe_subscription_id: string | null }>(
+      "SELECT quantity, status, stripe_subscription_id FROM subscriptions WHERE admin_id = $1 AND stripe_mode = $2 FOR UPDATE",
+      [adminId, stripeMode],
     );
-    const seat = sub.rows[0];
-    if (config.stripe && (!seat?.stripe_subscription_id || seat.stripe_mode !== (config.stripe.mode ?? "test") || (seat.status !== "trialing" && seat.status !== "active"))) {
+    const seat = sub?.rows[0];
+    if (stripe && (!seat?.stripe_subscription_id || (seat.status !== "trialing" && seat.status !== "active"))) {
       throw new AppError(402, "Start your trial in Checkout before creating a mailbox.");
     }
     const address = `${local}@${domain.name}`;
@@ -620,7 +808,7 @@ export async function createMailbox(db: pg.Pool, adminId: string, domainId: stri
       const domainStore = stored.rows[0];
       try {
         if (domainStore && !domainStore.stalwart_id) {
-          const published = await ensureDomain(config.stalwart, domain.name, openSecret(config.dataKey, domainStore.dkim_private_pem));
+          const published = await ensureDomain(config.stalwart, domain.name, openSecret(config.dataKey, domainStore.dkim_private_pem), dkimAlgorithm(domain.dkim_public));
           await client.query("UPDATE domains SET stalwart_id = $2 WHERE id = $1", [domainId, published]);
         }
         stalwartId = await ensureMailbox(config.stalwart, address, password, MAILBOX_QUOTA_BYTES, senderName);
@@ -629,10 +817,10 @@ export async function createMailbox(db: pg.Pool, adminId: string, domainId: stri
       }
     }
     const inserted = await client.query<MailboxView>(
-      `INSERT INTO mailboxes (admin_id, domain_id, address, local_part, disk_quota_bytes, status, stalwart_id, sender_name, native_sender_name_synced)
-       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8)
-       RETURNING id, address, sender_name, status, api_access, disk_quota_bytes::text`,
-      [adminId, domainId, address, local, MAILBOX_QUOTA_BYTES, stalwartId, senderName || null, stalwartId !== null],
+      `INSERT INTO mailboxes (admin_id, domain_id, address, local_part, disk_quota_bytes, status, stalwart_id, sender_name, native_sender_name_synced, promo_code_id, stripe_mode)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10)
+       RETURNING id, address, sender_name, status, api_access, disk_quota_bytes::text, promo_code_id IS NOT NULL AS promo_applied`,
+      [adminId, domainId, address, local, MAILBOX_QUOTA_BYTES, stalwartId, senderName || null, stalwartId !== null, promoId, promoId ? null : stripeMode],
     );
     if (!config.stalwart) {
       await client.query(
@@ -640,15 +828,17 @@ export async function createMailbox(db: pg.Pool, adminId: string, domainId: stri
         [address, await hashPassword(password), MAILBOX_QUOTA_BYTES],
       );
     }
-    if (config.stripe && seat?.stripe_subscription_id) {
+    if (promoId) {
+      await audit(client, adminId, "promo.redeem", promoId, inserted.rows[0]!.id);
+    } else if (stripe && seat?.stripe_subscription_id) {
       const live = await client.query<{ n: number }>(
-        "SELECT count(*)::int AS n FROM mailboxes WHERE admin_id = $1 AND status = 'active'",
-        [adminId],
+        "SELECT count(*)::int AS n FROM mailboxes WHERE admin_id = $1 AND status = 'active' AND promo_code_id IS NULL AND stripe_mode = $2",
+        [adminId, stripeMode],
       );
       const next = live.rows[0]?.n ?? 1;
       if (next > seat.quantity) {
-        await changeSeatQuantity(config.stripe, seat.stripe_subscription_id, next);
-        await client.query("UPDATE subscriptions SET quantity = $2, updated_at = now() WHERE admin_id = $1", [adminId, next]);
+        await changeSeatQuantity(stripe, seat.stripe_subscription_id, next);
+        await client.query("UPDATE subscriptions SET quantity = $2, updated_at = now() WHERE admin_id = $1 AND stripe_mode = $3", [adminId, next, stripeMode]);
       }
     } else if (!seat) {
       await client.query(
@@ -657,7 +847,7 @@ export async function createMailbox(db: pg.Pool, adminId: string, domainId: stri
         [adminId, String(TRIAL_DAYS)],
       );
     } else {
-      await client.query("UPDATE subscriptions SET quantity = quantity + 1, updated_at = now() WHERE admin_id = $1", [adminId]);
+      await client.query("UPDATE subscriptions SET quantity = quantity + 1, updated_at = now() WHERE admin_id = $1 AND stripe_mode = $2", [adminId, stripeMode]);
     }
     await audit(client, adminId, "mailbox.create", inserted.rows[0]!.id, address);
     await client.query("COMMIT");
@@ -754,12 +944,12 @@ export async function authenticateMailbox(db: Db, addressRaw: string, password: 
 
 export async function syncStalwartDomains(db: Db, config: Config): Promise<number> {
   if (!config.stalwart) return 0;
-  const missing = await db.query<{ id: string; name: string; dkim_private_pem: string }>(
-    "SELECT id, name, dkim_private_pem FROM domains WHERE state IN ('verifying', 'verified') AND ownership_verified_at IS NOT NULL AND stalwart_id IS NULL",
+  const missing = await db.query<{ id: string; name: string; dkim_private_pem: string; dkim_public: string }>(
+    "SELECT id, name, dkim_private_pem, dkim_public FROM domains WHERE state IN ('verifying', 'verified') AND ownership_verified_at IS NOT NULL AND stalwart_id IS NULL",
   );
   let synced = 0;
   for (const domain of missing.rows) {
-    const id = await ensureDomain(config.stalwart, domain.name, openSecret(config.dataKey, domain.dkim_private_pem));
+    const id = await ensureDomain(config.stalwart, domain.name, openSecret(config.dataKey, domain.dkim_private_pem), dkimAlgorithm(domain.dkim_public));
     await db.query("UPDATE domains SET stalwart_id = $2 WHERE id = $1 AND stalwart_id IS NULL", [domain.id, id]);
     synced += 1;
   }
@@ -905,8 +1095,8 @@ export async function deleteMailbox(db: pg.Pool, adminId: string, mailboxId: str
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtext('mtnmail-capacity'))");
-    const found = await client.query<{ address: string; stalwart_id: string | null }>(
-      "SELECT address, stalwart_id FROM mailboxes WHERE id = $1 AND admin_id = $2 AND status <> 'deleted' FOR UPDATE",
+    const found = await client.query<{ address: string; stalwart_id: string | null; promo_code_id: string | null; stripe_mode: StripeMode | null }>(
+      "SELECT address, stalwart_id, promo_code_id, stripe_mode FROM mailboxes WHERE id = $1 AND admin_id = $2 AND status <> 'deleted' FOR UPDATE",
       [mailboxId, adminId],
     );
     const row = found.rows[0];
@@ -918,22 +1108,27 @@ export async function deleteMailbox(db: pg.Pool, adminId: string, mailboxId: str
     await client.query("UPDATE directory_accounts SET disabled = true WHERE address = $1", [row.address]);
     await client.query("UPDATE api_keys SET revoked_at = now() WHERE mailbox_id = $1 AND revoked_at IS NULL", [mailboxId]);
     await client.query("DELETE FROM sessions WHERE mailbox_id = $1", [mailboxId]);
-    const seat = await client.query<{ quantity: number; stripe_subscription_id: string | null; stripe_mode: string }>(
-      "SELECT quantity, stripe_subscription_id, stripe_mode FROM subscriptions WHERE admin_id = $1 FOR UPDATE",
-      [adminId],
-    );
-    const next = Math.max((seat.rows[0]?.quantity ?? 1) - 1, 0);
-    if (config.stripe && seat.rows[0]?.stripe_subscription_id && seat.rows[0].stripe_mode === (config.stripe.mode ?? "test")) {
-      await changeSeatQuantity(config.stripe, seat.rows[0].stripe_subscription_id, next);
+    if (!row.promo_code_id) {
+      const mode = row.stripe_mode ?? "test";
+      const seat = await client.query<{ quantity: number; stripe_subscription_id: string | null }>(
+        "SELECT quantity, stripe_subscription_id FROM subscriptions WHERE admin_id = $1 AND stripe_mode = $2 FOR UPDATE",
+        [adminId, mode],
+      );
+      const next = Math.max((seat.rows[0]?.quantity ?? 1) - 1, 0);
+      if (seat.rows[0]?.stripe_subscription_id) {
+        const stripe = stripeProfile(config, mode);
+        if (!stripe) throw new AppError(503, "The Stripe environment for this mailbox is unavailable.");
+        await changeSeatQuantity(stripe, seat.rows[0].stripe_subscription_id, next);
+      }
+      await client.query(
+        `UPDATE subscriptions
+         SET quantity = $2,
+             status = CASE WHEN $2 = 0 THEN 'canceled' ELSE status END,
+             updated_at = now()
+         WHERE admin_id = $1 AND stripe_mode = $3`,
+        [adminId, next, mode],
+      );
     }
-    await client.query(
-      `UPDATE subscriptions
-       SET quantity = $2,
-           status = CASE WHEN $2 = 0 THEN 'canceled' ELSE status END,
-           updated_at = now()
-       WHERE admin_id = $1`,
-      [adminId, next],
-    );
     if (row.stalwart_id) {
       await client.query("INSERT INTO mailbox_cleanup (mailbox_id, address) VALUES ($1, $2)", [mailboxId, row.address]);
     }
@@ -1088,14 +1283,17 @@ export async function deleteAdminAccount(db: pg.Pool, adminId: string, reason: s
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtext('mtnmail-capacity'))");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`domains:${adminId}`]);
-    const found = await client.query<{ identity_subject: string | null; stripe_customer_id: string | null; stripe_subscription_id: string | null }>(
-      `SELECT a.identity_subject, s.stripe_customer_id, s.stripe_subscription_id
-       FROM admins a LEFT JOIN subscriptions s ON s.admin_id = a.id WHERE a.id = $1 FOR UPDATE OF a`, [adminId],
+    const found = await client.query<{ identity_subject: string | null; has_stripe_billing: boolean }>(
+      `SELECT a.identity_subject, EXISTS (SELECT 1 FROM subscriptions s WHERE s.admin_id = a.id
+          AND (s.stripe_customer_id IS NOT NULL OR s.stripe_subscription_id IS NOT NULL)) AS has_stripe_billing
+       FROM admins a WHERE a.id = $1 FOR UPDATE`, [adminId],
     );
     const row = found.rows[0];
     if (!row) throw new AppError(404, "Account not found.");
     if (row.identity_subject && !config.identity?.serviceAccount) throw new AppError(503, "Google identity deletion is not configured.");
-    if ((row.stripe_customer_id || row.stripe_subscription_id) && !config.stripe) throw new AppError(503, "Stripe account deletion is not configured.");
+    if (row.has_stripe_billing && !config.stripe && !config.stripeTestCleanupSecretKey) {
+      throw new AppError(503, "Stripe account deletion is not configured.");
+    }
     await client.query("INSERT INTO account_deletions (admin_id, reason) VALUES ($1, $2) ON CONFLICT DO NOTHING", [adminId, reason.trim()]);
     await client.query("UPDATE admins SET status = 'disabled' WHERE id = $1", [adminId]);
     await client.query("UPDATE domains SET state = 'removing' WHERE admin_id = $1 AND state <> 'removed'", [adminId]);
@@ -1109,37 +1307,45 @@ export async function deleteAdminAccount(db: pg.Pool, adminId: string, reason: s
   } finally {
     client.release();
   }
-  const completed = await processAccountDeletion(db, config, adminId);
-  if (!completed) throw new AppError(503, "Account access has been disabled. Cleanup will retry automatically.");
+  const pending = await processAccountDeletion(db, config, adminId);
+  if (pending) throw new AppError(503, pending);
 }
 
 type DeletionStage = "stalwart" | "identity" | "billing" | "brevo" | "database";
 
-async function processAccountDeletion(db: pg.Pool, config: Config, adminId: string): Promise<boolean> {
+function stripeDeletionKey(config: Config, mode: StripeMode): string {
+  const key = stripeProfile(config, mode)?.secretKey ?? (mode === "test" ? config.stripeTestCleanupSecretKey : undefined);
+  if (key) return key;
+  const environment = mode === "test" ? "a Stripe sandbox key" : "the matching Stripe secret key";
+  throw new AppError(503, `Account access has been disabled. Cleanup will retry when ${environment} is configured.`);
+}
+
+async function processAccountDeletion(db: pg.Pool, config: Config, adminId: string): Promise<string | null> {
+  const pending = "Account access has been disabled. Cleanup will retry automatically.";
   const client = await db.connect();
   const lock = `delete-admin:${adminId}`;
   let locked = false;
+  let stage: DeletionStage | undefined;
   try {
     locked = (await client.query<{ ready: boolean }>("SELECT pg_try_advisory_lock(hashtext($1)) AS ready", [lock])).rows[0]?.ready ?? false;
-    if (!locked) return false;
+    if (!locked) return pending;
     const result = await client.query<{
-      stage: DeletionStage; reason: string; email: string; identity_subject: string | null;
-      stripe_customer_id: string | null; stripe_subscription_id: string | null;
+      stage: DeletionStage; reason: string; identity_subject: string | null;
     }>(
-      `SELECT j.stage, j.reason, a.email, a.identity_subject, s.stripe_customer_id, s.stripe_subscription_id
-       FROM account_deletions j JOIN admins a ON a.id = j.admin_id
-       LEFT JOIN subscriptions s ON s.admin_id = a.id WHERE j.admin_id = $1`, [adminId],
+      `SELECT j.stage, j.reason, a.identity_subject
+       FROM account_deletions j JOIN admins a ON a.id = j.admin_id WHERE j.admin_id = $1`, [adminId],
     );
     const job = result.rows[0];
-    if (!job) return true;
-    const advance = async (stage: DeletionStage) => {
-      await client.query("UPDATE account_deletions SET stage = $2 WHERE admin_id = $1", [adminId, stage]);
-      job.stage = stage;
+    if (!job) return null;
+    stage = job.stage;
+    const advance = async (nextStage: DeletionStage) => {
+      await client.query("UPDATE account_deletions SET stage = $2 WHERE admin_id = $1", [adminId, nextStage]);
+      stage = nextStage;
     };
     const domains = await client.query<{ id: string; name: string; stalwart_id: string | null }>(
       "SELECT id, name, stalwart_id FROM domains WHERE admin_id = $1 AND state = 'removing'", [adminId],
     );
-    if (job.stage === "stalwart") {
+    if (stage === "stalwart") {
       const boxes = await client.query<{ address: string }>(
         "SELECT address FROM mailboxes WHERE admin_id = $1 AND status <> 'deleted' AND stalwart_id IS NOT NULL", [adminId],
       );
@@ -1150,21 +1356,25 @@ async function processAccountDeletion(db: pg.Pool, config: Config, adminId: stri
       }
       await advance("identity");
     }
-    if (job.stage === "identity") {
+    if (stage === "identity") {
       if (job.identity_subject) {
         if (!config.identity?.serviceAccount) throw new Error("Google identity deletion is unavailable");
         await createIdentityClient(config.identity).deleteUser(job.identity_subject);
       }
       await advance("billing");
     }
-    if (job.stage === "billing") {
-      if (job.stripe_customer_id || job.stripe_subscription_id) {
-        if (!config.stripe) throw new Error("Stripe deletion is unavailable");
-        await deleteStripeAccount(config.stripe, job.stripe_customer_id, job.stripe_subscription_id);
+    if (stage === "billing") {
+      const billing = await client.query<{ stripe_customer_id: string | null; stripe_subscription_id: string | null; stripe_mode: StripeMode }>(
+        `SELECT stripe_customer_id, stripe_subscription_id, stripe_mode FROM subscriptions WHERE admin_id = $1
+         AND (stripe_customer_id IS NOT NULL OR stripe_subscription_id IS NOT NULL)`, [adminId],
+      );
+      const profiles = billing.rows.map((row) => ({ ...row, key: stripeDeletionKey(config, row.stripe_mode) }));
+      for (const row of profiles) {
+        await deleteStripeAccount(row.key, row.stripe_customer_id, row.stripe_subscription_id);
       }
       await advance("brevo");
     }
-    if (job.stage === "brevo") {
+    if (stage === "brevo") {
       for (const domain of domains.rows) await releaseBrevoRegistration(db, config, domain.name, domain.id);
       await advance("database");
     }
@@ -1184,15 +1394,15 @@ async function processAccountDeletion(db: pg.Pool, config: Config, adminId: stri
     await audit(client, "superadmin", "admin.delete", adminId, job.reason);
     await client.query("DELETE FROM admins WHERE id = $1", [adminId]);
     await client.query("COMMIT");
-    return true;
-  } catch {
+    return null;
+  } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
     await client.query(
       `UPDATE account_deletions SET attempts = attempts + 1,
        next_attempt_at = now() + LEAST(60, 1 << LEAST(attempts, 6)) * interval '1 minute' WHERE admin_id = $1`, [adminId],
     );
-    console.error("Account deletion will retry", adminId);
-    return false;
+    console.error("Account deletion will retry", { adminId, stage });
+    return stage === "billing" && error instanceof AppError ? error.message : pending;
   } finally {
     let discard = false;
     try { if (locked) await client.query("SELECT pg_advisory_unlock(hashtext($1))", [lock]); }
@@ -1290,24 +1500,38 @@ export async function superadminView(db: Db): Promise<Record<string, unknown>> {
   };
 }
 
+type DashboardAdmin = {
+  id: string; email: string; status: string; deleting: boolean; domains: number; mailboxes: number; created_at: Date;
+};
+
 export async function dashboard(db: Db): Promise<{
   capacity: Awaited<ReturnType<typeof capacity>>;
   circuitOpen: boolean;
   ceiling: number | null;
   webhookSecret: string;
   verifyingDomains: number;
-  admins: { id: string; email: string; status: string; domains: number; mailboxes: number; created_at: Date }[];
+  promoCodes: PromoCodeView[];
+  stripeMode: StripeMode | null;
+  admins: DashboardAdmin[];
   events: { event_type: string; sender: string | null; created_at: Date }[];
   audit: { actor: string; action: string; object_id: string | null; detail: string; created_at: Date }[];
 }> {
   const current = await settings(db);
-  const admins = await db.query<{ id: string; email: string; status: string; domains: number; mailboxes: number; created_at: Date }>(
+  const admins = await db.query<DashboardAdmin>(
     `SELECT a.id, a.email, a.status, a.created_at,
+            EXISTS (SELECT 1 FROM account_deletions j WHERE j.admin_id = a.id) AS deleting,
             (SELECT count(*)::int FROM domains d WHERE d.admin_id = a.id AND d.state <> 'removed') AS domains,
             (SELECT count(*)::int FROM mailboxes m WHERE m.admin_id = a.id AND m.status = 'active') AS mailboxes
      FROM admins a ORDER BY a.created_at DESC LIMIT 100`,
   );
   const verifying = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM domains WHERE state = 'verifying'");
+  const promos = await db.query<PromoCodeView>(
+    `SELECT code, starts_on::text, ends_on::text,
+       CASE WHEN (now() AT TIME ZONE 'UTC')::date < starts_on THEN 'Scheduled'
+            WHEN (now() AT TIME ZONE 'UTC')::date > ends_on THEN 'Expired'
+            ELSE 'Active' END AS status
+     FROM promo_codes ORDER BY starts_on DESC, code`,
+  );
   const events = await db.query<{ event_type: string; sender: string | null; created_at: Date }>(
     "SELECT event_type, sender, created_at FROM abuse_events ORDER BY created_at DESC LIMIT 20",
   );
@@ -1320,6 +1544,8 @@ export async function dashboard(db: Db): Promise<{
     ceiling: current.brevo_daily_ceiling,
     webhookSecret: current.webhook_secret,
     verifyingDomains: verifying.rows[0]?.n ?? 0,
+    promoCodes: promos.rows,
+    stripeMode: current.stripe_mode,
     admins: admins.rows,
     events: events.rows,
     audit: audit.rows,
