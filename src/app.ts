@@ -10,6 +10,8 @@ import { AppError } from "./service.js";
 import { sha256 } from "./crypto.js";
 import { asSystem, scoped } from "./db.js";
 import { submitMailboxMessage } from "./submission.js";
+import { allowContactDelivery, contactLimits, deliverContactMessage } from "./contact.js";
+import { envelopeAddress } from "./message.js";
 import { Refusal, usageForMailbox } from "./quota.js";
 import * as svc from "./service.js";
 import { assertCsrf, closeSession, openSession, readSession, publicCookie, throttleLogin, type Session } from "./sessions.js";
@@ -18,7 +20,7 @@ import { listMessages } from "./mailstore.js";
 import { handleMcp } from "./mcp.js";
 import * as pages from "./pages.js";
 import { registerProduct } from "./product.js";
-import { agentGuide, landingPage } from "./site.js";
+import { agentGuide, landingPage, type LandingContact } from "./site.js";
 import { brandIcon } from "./onboarding.js";
 import { detectDnsProvider, lookupNameservers, type DnsCredential, type DnsUpdateProgress } from "./dns-provider.js";
 
@@ -95,13 +97,56 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
   app.get("/agents", async (_request, reply) => reply.type("text/html").send(guide.html));
   app.get("/agents.md", async (_request, reply) => reply.type("text/markdown; charset=utf-8").send(guide.markdown));
 
-  app.get("/", async (request, reply) => {
+  const renderLanding = async (request: FastifyRequest, reply: FastifyReply, contact?: LandingContact) => {
     const [stripe, session] = await Promise.all([svc.activeStripe(db, config), adminSession(db, request)]);
     return reply.type("text/html").send(landingPage({
       signupOpen: await svc.signupIsOpen(db, config, stripe),
       signedIn: Boolean(session),
       stripeMode: stripe ? stripe.mode ?? "test" : null,
+      supportAddress: `support@${config.platformDomain}`,
+      contact,
     }));
+  };
+  app.get<{ Querystring: { contact?: string } }>("/", (request, reply) =>
+    renderLanding(request, reply, { sent: request.query.contact === "sent" }));
+
+  const contactSent = "/?contact=sent#contact";
+  const contactOrigin = new URL(config.publicOrigin).origin;
+  app.post("/contact", { bodyLimit: 48 * 1024, errorHandler: async (error, request, reply) => {
+    if (error.statusCode !== 413) throw error;
+    return renderLanding(request, reply.code(413).header("cache-control", "no-store"), { error: "Use 4,000 characters or fewer for your feedback." });
+  } }, async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const origin = request.headers.origin;
+    if ((origin && origin !== contactOrigin) || request.headers["sec-fetch-site"] === "cross-site") {
+      return renderLanding(request, reply.code(403), { error: "Open the MTNMail landing page and send your feedback from there." });
+    }
+    const body = form(request);
+    if (body.website) return reply.redirect(contactSent, 303);
+    const name = body.name?.trim() ?? "";
+    const email = body.email?.trim() ?? "";
+    const message = body.message?.replace(/\r\n?/g, "\n").trim() ?? "";
+    const values = {
+      name: name.slice(0, contactLimits.name),
+      email: email.slice(0, contactLimits.email),
+      message: message.slice(0, contactLimits.message),
+    };
+    const normalizedEmail = envelopeAddress(body.email ?? "");
+    const error = !name || name.length > contactLimits.name || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(name) ? "Enter your name on one line, using 100 characters or fewer."
+      : !normalizedEmail ? "Enter a valid email address."
+        : !message || message.length > contactLimits.message || /[\x00-\x08\x0b-\x1f\x7f]/.test(message) ? "Enter feedback of up to 4,000 characters." : "";
+    if (error || !normalizedEmail) return renderLanding(request, reply.code(400), { values, error });
+    if (!(await allowContactDelivery(db, request.ip))) {
+      reply.header("retry-after", String(3600 - Math.floor(Date.now() / 1000) % 3600));
+      return renderLanding(request, reply.code(429), { values, error: "Too many submissions right now. Try again later.", offerEmail: true });
+    }
+    try {
+      await deliverContactMessage(db, config, { name, email: normalizedEmail, message });
+    } catch {
+      console.error("MTNMail could not deliver website feedback to the support inbox.");
+      return renderLanding(request, reply.code(503), { values, error: "We couldn’t send your feedback. Try again.", offerEmail: true });
+    }
+    return reply.redirect(contactSent, 303);
   });
   for (const path of ["/mtnmail", "/mtnmail/"]) {
     app.get<{ Querystring: { address?: string } }>(path, async (request, reply) => {

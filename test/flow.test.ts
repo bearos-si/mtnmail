@@ -106,6 +106,79 @@ test("the landing and sign-up pages reflect whether new accounts are open", asyn
   assert.doesNotMatch(closedLanding.body, /href="\/users\?view=signup"/);
 });
 
+test("the public feedback form validates submissions and limits repeated delivery", async () => {
+  const support = await verifiedMailbox("contact-owner@example.com", config.platformDomain, "support");
+  const landing = await app.inject({ url: "/" });
+  assert.match(landing.body, /id="contact-heading">Share your feedback/);
+  assert.match(landing.body, />Send feedback<\/button>/);
+
+  const submitted = { name: "Ada Chen", email: "Ada+help@example.com", message: "How can I add a second domain?" };
+  const post = (fields: Record<string, string> = submitted, origin = config.publicOrigin) => app.inject({
+    method: "POST", url: "/contact", headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+    payload: new URLSearchParams(fields).toString(),
+  });
+  assert.equal((await post(submitted, "https://elsewhere.example")).statusCode, 403);
+  const invalid = await post({ ...submitted, email: "ada@example.com\r\nBcc: third@example.com", message: "<script>leave me here</script>" });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(invalid.headers["cache-control"], "no-store");
+  assert.match(invalid.body, /Enter a valid email address/);
+  assert.match(invalid.body, /&lt;script&gt;leave me here&lt;\/script&gt;/);
+  assert.equal((await post({ ...submitted, website: "spam.example" })).statusCode, 303);
+  const inbox = () => pool.query<{ from_address: string; recipients: string; subject: string; body_text: string }>(
+    `SELECT msg.from_address, msg.recipients, msg.subject, msg.body_text FROM messages msg JOIN mailboxes m ON m.id = msg.mailbox_id
+     WHERE m.address = $1 AND msg.folder = 'inbox'`, [support.address],
+  );
+  assert.equal((await inbox()).rowCount, 0);
+
+  const sent = await post();
+  assert.equal(sent.statusCode, 303, sent.body);
+  assert.equal(sent.headers.location, "/?contact=sent#contact");
+  assert.match((await app.inject({ url: "/?contact=sent" })).body, /Thanks for sharing your feedback/);
+  assert.deepEqual((await inbox()).rows, [{ from_address: "website@mtnmail.test", recipients: support.address, subject: "MTNMail website feedback",
+    body_text: "Name: Ada Chen\nEmail: ada+help@example.com\n\nHow can I add a second domain?" }]);
+
+  for (let index = 0; index < 5; index++) assert.equal((await post()).statusCode, 303);
+  const limited = await post();
+  assert.equal(limited.statusCode, 429);
+  assert.ok(Number(limited.headers["retry-after"]) > 0);
+  assert.match(limited.body, /href="mailto:support@mtnmail\.test">Email your feedback/);
+  assert.equal((await inbox()).rowCount, 6);
+});
+
+test("the feedback form imports an unread email into the support inbox with a reply address", async (t) => {
+  const support = await verifiedMailbox("native-contact-owner@example.com", config.platformDomain, "support");
+  await pool.query("UPDATE mailboxes SET stalwart_id = 'contact-account' WHERE address = $1", [support.address]);
+  const native = await buildApp(pool, { ...config, stalwart: { url: "http://127.0.0.1:7777", adminUser: "fixture", adminPassword: "fixture" } });
+  t.after(() => native.close());
+  let acceptImport = false;
+  const calls = t.mock.method(globalThis, "fetch", async (url: string | URL, options: RequestInit) => {
+    const path = new URL(url).pathname;
+    const raw = String(options.body);
+    if (path === "/jmap/upload/contact-account/") {
+      assert.match(raw, /^To: support@mtnmail\.test\r\nReply-To: ada@example\.com\r\n/m);
+      const [, encoded] = raw.split("\r\n\r\n");
+      assert.equal(Buffer.from(encoded, "base64").toString("utf8"), "Name: Adá\nEmail: ada@example.com\n\nPlease help.");
+      return Response.json({ blobId: "contact-blob" });
+    }
+    assert.equal(path, "/jmap/");
+    const [[method, args, tag]] = JSON.parse(raw).methodCalls;
+    assert.equal(args.accountId, "contact-account");
+    if (method === "Mailbox/get") return Response.json({ methodResponses: [[method, { list: [{ id: "contact-inbox", role: "inbox" }] }, tag]] });
+    assert.equal(method, "Email/import");
+    assert.deepEqual(args.emails.message, { blobId: "contact-blob", mailboxIds: { "contact-inbox": true }, keywords: {} });
+    return Response.json({ methodResponses: [[method, acceptImport ? { created: { message: { id: "contact-message" } } }
+      : { notCreated: { message: { type: "overQuota" } } }, tag]] });
+  });
+  const submit = () => native.inject({ method: "POST", url: "/contact", payload: { name: "Adá", email: "ada@example.com", message: "Please help." } });
+  const refused = await submit();
+  assert.equal(refused.statusCode, 503);
+  assert.match(refused.body, /We couldn’t send your feedback/);
+  assert.match(refused.body, /Please help\./);
+  acceptImport = true;
+  assert.equal((await submit()).statusCode, 303);
+  assert.equal(calls.mock.callCount(), 6);
+});
+
 test("Stripe test signup opens only on the configured HTTPS test origin", async (t) => {
   const staging: Config = {
     ...config,

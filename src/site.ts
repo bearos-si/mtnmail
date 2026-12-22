@@ -2,11 +2,12 @@ import { readFileSync } from "node:fs";
 import MarkdownIt from "markdown-it";
 import type { Subscription } from "./billing.js";
 import { MAX_DOMAINS, TRIAL_DAYS } from "./config.js";
+import { contactLimits, type ContactFields } from "./contact.js";
 import { formFeedback, onboardingHeader, onboardingStyle, setupProgress } from "./onboarding.js";
 import { escapeHtml as esc, passwordEye, passwordConfirmationScript } from "./pages.js";
 
 const siteStyle = `
-  .landing, .landing-footer { max-width: 1200px; margin-inline: auto; padding-inline: clamp(16px, 4vw, 42px); }
+  .landing, .landing-footer, .contact-section { max-width: 1200px; margin-inline: auto; padding-inline: clamp(16px, 4vw, 42px); }
   .landing {
     padding-block: clamp(40px, 8vw, 100px) clamp(30px, 7vw, 80px); display: grid; align-items: center;
     grid-template-columns: minmax(0, 1.06fr) minmax(0, .94fr); gap: clamp(25px, 6vw, 76px);
@@ -37,6 +38,22 @@ const siteStyle = `
   }
   .landing-footer h2 { font-size: 15px; margin: 0 0 4px; letter-spacing: -.015em; }
   .landing-footer p { margin: 0; color: var(--muted); font-size: 14px; }
+  .contact-section { padding-block: 0 clamp(38px, 7vw, 78px); scroll-margin-top: 24px; }
+  .contact-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: clamp(18px, 6vw, 76px); border-top: 1px solid var(--border); padding-top: clamp(24px, 5vw, 48px); }
+  .contact-intro h2 { margin-bottom: 10px; font: 400 clamp(35px, 4.5vw, 52px)/1.03 var(--display); letter-spacing: -.05em; }
+  .contact-intro p { color: var(--muted); max-width: 34ch; margin-bottom: 12px; }
+  .contact-intro a { overflow-wrap: anywhere; }
+  .contact-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .contact-layout label { display: block; }
+  .onboarding .contact-layout form { margin: 0; }
+  .onboarding .contact-layout textarea {
+    display: block; width: 100%; min-height: 128px; margin-top: 5px; padding: .65rem .8rem; resize: vertical;
+    border: 1px solid var(--input-border); border-radius: 9px; color: var(--ink); background: var(--surface); font: inherit;
+    font-size: 16px; font-weight: 400; line-height: 1.4;
+  }
+  .onboarding .contact-layout textarea:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+  .contact-layout .contact-message { margin-top: 14px; }
+  .contact-layout .actions { margin-top: 14px; }
   .onboarding .auth { max-width: 525px; }
   .auth form.stack > button { width: 100%; margin-top: 4px; }
   .auth .hint { display: block; margin-top: 4px; }
@@ -69,16 +86,17 @@ const siteStyle = `
   .agent-doc table { width: 100%; border-collapse: collapse; margin-bottom: 16px; }
   .agent-doc :is(th, td) { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
   @media (max-width: 690px) {
-    .landing, .landing-footer > div { grid-template-columns: 1fr; }
+    .landing, .landing-footer > div, .contact-layout { grid-template-columns: 1fr; }
     .sample { min-height: 245px; }
   }
+  @media (max-width: 420px) { .contact-fields { grid-template-columns: 1fr; } }
 `;
 
 export const signupPaused = "New account sign-ups are paused.";
 
-function sitePage(title: string, body: string, accountLabel: string, signOut = ""): string {
+function sitePage(title: string, body: string, accountLabel: string, signOut = "", links = ""): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#f5f5ef"><link rel="icon" href="/brand.svg" type="image/svg+xml"><title>${esc(title)}</title><style>${onboardingStyle}${siteStyle}</style></head><body class="onboarding">
-    ${onboardingHeader(accountLabel, signOut)}
+    ${onboardingHeader(accountLabel, signOut, links)}
     ${body}${formFeedback}
   </body></html>`;
 }
@@ -130,12 +148,17 @@ export function agentGuide(publicOrigin: string): { html: string; markdown: stri
   return { html, markdown };
 }
 
-export function landingPage(input: { signupOpen: boolean; signedIn: boolean; stripeMode: "test" | "live" | null }): string {
+export type LandingContact = { values?: ContactFields; error?: string; sent?: boolean; offerEmail?: boolean };
+
+export function landingPage(input: {
+  signupOpen: boolean; signedIn: boolean; stripeMode: "test" | "live" | null; supportAddress: string; contact?: LandingContact;
+}): string {
   const start = input.signedIn
     ? `<a class="pill" href="/users">Manage domains</a>`
     : input.signupOpen
       ? `<a class="pill" href="/users?view=signup">Create an account</a>`
       : `<a class="pill" href="/users">Sign in</a>`;
+  const { values, error, sent, offerEmail } = input.contact ?? {};
   return sitePage("MTNMail | Email for your domain", `<main>
     <section class="landing">
       <div>
@@ -155,7 +178,25 @@ export function landingPage(input: { signupOpen: boolean; signedIn: boolean; str
       <section><h2>What you’ll need</h2><p>An existing email address and access to your domain’s DNS settings.</p></section>
       <section><h2>Using an AI agent?</h2><p><a href="/agents">Read the setup guide</a> to connect it to a mailbox.</p></section>
     </div></div>
-  </main>`, input.signedIn ? "Domains" : "Account sign in");
+    <section class="contact-section" id="contact" aria-labelledby="contact-heading"><div class="contact-layout">
+      <div class="contact-intro"><h2 id="contact-heading">Share your feedback</h2>
+        <p>Tell the MTNMail team what’s working well and what we could improve.</p>
+      </div>
+      <div class="card">
+        ${sent ? '<p class="banner" role="status">Thanks for sharing your feedback.</p>' : ""}
+        ${error ? `<p class="error" role="alert" tabindex="-1" data-focus-error>${esc(error)}${offerEmail ? ` <a href="mailto:${esc(input.supportAddress)}">Email your feedback</a>.` : ""}</p>` : ""}
+        <form method="post" action="/contact#contact">
+          <div class="contact-fields">
+            <label>Name<input type="text" name="name" autocomplete="name" maxlength="${contactLimits.name}" value="${esc(values?.name ?? "")}" required></label>
+            <label>Email address<input type="email" name="email" autocomplete="email" maxlength="${contactLimits.email}" value="${esc(values?.email ?? "")}" required></label>
+          </div>
+          <label class="contact-message">Your feedback<textarea name="message" rows="5" maxlength="${contactLimits.message}" required>${esc(values?.message ?? "")}</textarea></label>
+          <div hidden><label>Website<input type="text" name="website" autocomplete="off" tabindex="-1"></label></div>
+          <div class="actions"><button type="submit" data-busy="Sending feedback…">Send feedback</button></div>
+        </form>
+      </div>
+    </div></section>
+  </main>`, input.signedIn ? "Domains" : "Account sign in", "", '<a href="#contact">Feedback</a>');
 }
 
 export type AccountView = "signin" | "signup" | "reset";

@@ -16,11 +16,12 @@ function encodeHeader(value: string): string {
 
 export function composeMail(
   from: string, recipients: string[], subject: string, text: string,
-  { allowEmptyRecipients = false, senderName = "" }: { allowEmptyRecipients?: boolean; senderName?: string } = {},
+  { allowEmptyRecipients = false, senderName = "", replyTo }: { allowEmptyRecipients?: boolean; senderName?: string; replyTo?: string } = {},
 ) {
   const sender = envelopeAddress(from);
   const normalized = recipients.map(envelopeAddress);
-  if (!sender || normalized.some((address) => !address) || (!allowEmptyRecipients && !normalized.length)) {
+  const replyAddress = replyTo === undefined ? undefined : envelopeAddress(replyTo);
+  if (!sender || replyAddress === null || normalized.some((address) => !address) || (!allowEmptyRecipients && !normalized.length)) {
     throw new Error("Enter valid email addresses.");
   }
   if (/[\x00-\x1f\x7f]/.test(subject) || subject.length > 200) throw new Error("Use a single-line subject of 200 characters or fewer.");
@@ -36,7 +37,8 @@ export function composeMail(
     recipients: to,
     queueId,
     raw: [
-      `From: ${fromHeader}`, `To: ${to.join(",\r\n ")}`, `Subject: ${encodedSubject}`, `Message-ID: <${messageId}>`,
+      `From: ${fromHeader}`, `To: ${to.join(",\r\n ")}`, ...(replyAddress ? [`Reply-To: ${replyAddress}`] : []),
+      `Subject: ${encodedSubject}`, `Message-ID: <${messageId}>`,
       `Date: ${new Date().toUTCString()}`, "MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8",
       "Content-Transfer-Encoding: base64", "", body,
     ].join("\r\n"),

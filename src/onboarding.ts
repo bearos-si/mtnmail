@@ -38,10 +38,10 @@ export function setupProgress(current: SetupStage, billingEnabled: boolean): str
   }).join("")}</ol>`;
 }
 
-export function onboardingHeader(accountLabel: string, signOut = ""): string {
+export function onboardingHeader(accountLabel: string, signOut = "", links = ""): string {
   return `<header class="portal-header"><div class="portal-nav">
     <a class="portal-brand" href="/"><img src="/brand.svg" width="34" height="34" alt="">MTNMail</a>
-    <nav aria-label="Main">${accountLabel ? `<a href="/users">${accountLabel}</a>` : ""}<a href="/mtnmail/">Webmail</a>${signOut}</nav>
+    <nav aria-label="Main">${links}${accountLabel ? `<a href="/users">${accountLabel}</a>` : ""}<a href="/mtnmail/">Webmail</a>${signOut}</nav>
   </div></header>`;
 }
 

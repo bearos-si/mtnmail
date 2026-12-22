@@ -375,7 +375,7 @@ export async function setJmapSeen(config: StalwartConfig, accountId: string, id:
   return Object.hasOwn(response.set?.updated ?? {}, id);
 }
 
-async function saveJmapDraft(config: StalwartConfig, accountId: string, drafts: string, raw: string): Promise<string> {
+async function importJmapMail(config: StalwartConfig, accountId: string, folderId: string, raw: string, keywords: Record<string, boolean>): Promise<string> {
   const upload = await fetch(`${config.url}/jmap/upload/${encodeURIComponent(accountId)}/`, {
     method: "POST", headers: { authorization: basic(config.adminUser, config.adminPassword), "content-type": "message/rfc822" },
     body: raw, signal: AbortSignal.timeout(20000), redirect: "error",
@@ -384,10 +384,20 @@ async function saveJmapDraft(config: StalwartConfig, accountId: string, drafts: 
   const blob = await upload.json() as { blobId?: string };
   if (!blob.blobId) throw new StalwartFailure(502, "The mail server did not return an upload id.");
   const response = await jmap(config, [["Email/import", {
-    accountId, emails: { message: { blobId: blob.blobId, mailboxIds: { [drafts]: true }, keywords: { "$draft": true, "$seen": true } } },
+    accountId, emails: { message: { blobId: blob.blobId, mailboxIds: { [folderId]: true }, keywords } },
   }, "import"]], [MAIL]);
-  assertSet(response.import, "Draft");
+  assertSet(response.import, keywords.$draft ? "Draft" : "Message");
   return createdId(response.import, "message");
+}
+
+function saveJmapDraft(config: StalwartConfig, accountId: string, drafts: string, raw: string): Promise<string> {
+  return importJmapMail(config, accountId, drafts, raw, { "$draft": true, "$seen": true });
+}
+
+export async function deliverJmapInbox(config: StalwartConfig, accountId: string, raw: string): Promise<void> {
+  const inbox = (await mailFolders(config, accountId)).get("inbox");
+  if (!inbox) throw new StalwartFailure(503, "The mailbox has no inbox folder.");
+  await importJmapMail(config, accountId, inbox, raw, {});
 }
 
 export async function createJmapDraft(config: StalwartConfig, accountId: string, raw: string): Promise<string> {
