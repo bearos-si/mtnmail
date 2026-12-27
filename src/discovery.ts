@@ -17,12 +17,14 @@ export function publicPageHead(origin: string, path: PublicPage): string {
   const { title, description } = publicPages[path];
   const canonical = new URL(path, origin).href;
   const home = new URL("/", origin).href;
+  const logo = new URL("/apple-touch-icon.png", origin).href;
+  const logoAlt = "MTNMail logo with a mountain-shaped M on a green background";
   const organizationId = `${home}#organization`;
   const websiteId = `${home}#website`;
   const markup = path === "/" ? {
     "@context": "https://schema.org",
     "@graph": [
-      { "@type": "Organization", "@id": organizationId, name: "MTNMail", alternateName: "Mountain Mail", url: home, logo: new URL("/apple-touch-icon.png", origin).href },
+      { "@type": "Organization", "@id": organizationId, name: "MTNMail", alternateName: "Mountain Mail", url: home, logo },
       { "@type": "WebSite", "@id": websiteId, name: "MTNMail", alternateName: "Mountain Mail", url: home, publisher: { "@id": organizationId } },
       { "@type": "Service", name: "MTNMail Custom Domain Email Hosting", serviceType: "Email hosting", url: home, description, provider: { "@id": organizationId } },
     ],
@@ -40,6 +42,13 @@ export function publicPageHead(origin: string, path: PublicPage): string {
     <meta property="og:title" content="${esc(title)}">
     <meta property="og:description" content="${esc(description)}">
     <meta property="og:url" content="${esc(canonical)}">
+    <meta property="og:image" content="${esc(logo)}">
+    <meta property="og:image:alt" content="${esc(logoAlt)}">
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="${esc(title)}">
+    <meta name="twitter:description" content="${esc(description)}">
+    <meta name="twitter:image" content="${esc(logo)}">
+    <meta name="twitter:image:alt" content="${esc(logoAlt)}">
     <script type="application/ld+json">${JSON.stringify(markup).replaceAll("<", "\\u003c")}</script>`;
 }
 

@@ -115,6 +115,9 @@ test("public discovery uses the configured origin and analytics stays off accoun
   assert.equal(landing.statusCode, 200);
   assert.equal(landing.headers["x-robots-tag"], undefined);
   assert.match(landing.body, /rel="canonical" href="https:\/\/mail\.example\/"/);
+  assert.match(landing.body, /name="twitter:card" content="summary"/);
+  assert.match(landing.body, /name="twitter:image" content="https:\/\/mail\.example\/apple-touch-icon\.png"/);
+  assert.match(landing.body, /property="og:image" content="https:\/\/mail\.example\/apple-touch-icon\.png"/);
   assert.match(landing.body, /"@type":"WebSite"/);
   assert.match(landing.body, /data-measurement-id="G-FIXTURE000"/);
   assert.match(landing.body, /src="\/assets\/site-analytics\.js"/);
