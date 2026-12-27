@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 type SetupStage = "account" | "domain" | "dns" | "billing" | "mailbox";
 
 export const brandIcon = readFileSync(new URL("./assets/brand.svg", import.meta.url), "utf8");
-export const brandLinks = `<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48 64x64">
+export const brandLinks = `<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
   <link rel="icon" href="/brand.svg" type="image/svg+xml" sizes="any">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">`;
 

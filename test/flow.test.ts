@@ -118,6 +118,11 @@ test("public discovery uses the configured origin and analytics stays off accoun
   assert.match(landing.body, /name="twitter:card" content="summary"/);
   assert.match(landing.body, /name="twitter:image" content="https:\/\/mail\.example\/apple-touch-icon\.png"/);
   assert.match(landing.body, /property="og:image" content="https:\/\/mail\.example\/apple-touch-icon\.png"/);
+  assert.match(landing.body, /rel="icon" href="\/favicon-32\.png" type="image\/png" sizes="32x32"/);
+  const favicon = await site.inject("/favicon-32.png");
+  assert.equal(favicon.statusCode, 200);
+  assert.equal(favicon.headers["content-type"], "image/png");
+  assert.equal(favicon.headers["x-robots-tag"], undefined);
   assert.match(landing.body, /"@type":"WebSite"/);
   assert.match(landing.body, /data-measurement-id="G-FIXTURE000"/);
   assert.match(landing.body, /src="\/assets\/site-analytics\.js"/);
