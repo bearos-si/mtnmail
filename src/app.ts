@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, readFileSync } from "node:fs";
 import { freemem, loadavg, totalmem } from "node:os";
 import cookie from "@fastify/cookie";
 import formbody from "@fastify/formbody";
@@ -58,20 +58,26 @@ function sendError(reply: FastifyReply, error: unknown, json: boolean): FastifyR
   return reply.code(status).type("text/html").send(pages.guestPage("MTNMail", message, "login"));
 }
 
+const brandAssetTypes = {
+  "/favicon.ico": "image/x-icon",
+  "/favicon-32.png": "image/png",
+  "/apple-touch-icon.png": "image/png",
+  "/safari-pinned-tab.svg": "image/svg+xml",
+  "/mtnmail-social.png": "image/png",
+};
+
 function registerBrandAssets(app: FastifyInstance): void {
   app.get("/brand.svg", async (_request, reply) => reply.type("image/svg+xml").send(brandIcon));
-  app.get("/favicon.ico", async (_request, reply) =>
-    reply.type("image/x-icon").send(createReadStream(new URL("./assets/favicon.ico", import.meta.url))));
-  app.get("/favicon-32.png", async (_request, reply) =>
-    reply.type("image/png").send(createReadStream(new URL("./assets/favicon-32.png", import.meta.url))));
-  app.get("/apple-touch-icon.png", async (_request, reply) =>
-    reply.type("image/png").send(createReadStream(new URL("./assets/apple-touch-icon.png", import.meta.url))));
+  for (const [path, type] of Object.entries(brandAssetTypes)) {
+    const image = readFileSync(new URL(`./assets${path}`, import.meta.url));
+    app.get(path, async (_request, reply) => reply.type(type).send(image));
+  }
 }
 
 export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, trustProxy: ["127.0.0.1", "::1"] });
   const dnsUpdates = new Map<string, DnsUpdateProgress>();
-  const publicPaths = new Set(["/", "/agents", "/agents.md", "/llms.txt", "/robots.txt", "/sitemap.xml", "/brand.svg", "/favicon.ico", "/favicon-32.png", "/apple-touch-icon.png"]);
+  const publicPaths = new Set(["/", "/agents", "/agents.md", "/llms.txt", "/robots.txt", "/sitemap.xml", "/brand.svg", ...Object.keys(brandAssetTypes)]);
   app.addHook("onRequest", (_request, _reply, done) => scoped({}, done));
   app.addHook("onSend", async (request, reply, payload) => {
     if (request.cookies?.mtnmail_admin || request.cookies?.mtnmail_mail || request.headers.authorization || reply.hasHeader("set-cookie")) {

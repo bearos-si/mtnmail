@@ -18,7 +18,8 @@ export function publicPageHead(origin: string, path: PublicPage): string {
   const canonical = new URL(path, origin).href;
   const home = new URL("/", origin).href;
   const logo = new URL("/apple-touch-icon.png", origin).href;
-  const logoAlt = "MTNMail logo with a mountain-shaped M on a green background";
+  const socialImage = new URL("/mtnmail-social.png", origin).href;
+  const socialImageAlt = "MTNMail wordmark and mountain-shaped M logo";
   const organizationId = `${home}#organization`;
   const websiteId = `${home}#website`;
   const markup = path === "/" ? {
@@ -42,13 +43,17 @@ export function publicPageHead(origin: string, path: PublicPage): string {
     <meta property="og:title" content="${esc(title)}">
     <meta property="og:description" content="${esc(description)}">
     <meta property="og:url" content="${esc(canonical)}">
-    <meta property="og:image" content="${esc(logo)}">
-    <meta property="og:image:alt" content="${esc(logoAlt)}">
-    <meta name="twitter:card" content="summary">
+    <meta property="og:image" content="${esc(socialImage)}">
+    <meta property="og:image:type" content="image/png">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="600">
+    <meta property="og:image:alt" content="${socialImageAlt}">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:site" content="@mtnemail">
     <meta name="twitter:title" content="${esc(title)}">
     <meta name="twitter:description" content="${esc(description)}">
-    <meta name="twitter:image" content="${esc(logo)}">
-    <meta name="twitter:image:alt" content="${esc(logoAlt)}">
+    <meta name="twitter:image" content="${esc(socialImage)}">
+    <meta name="twitter:image:alt" content="${socialImageAlt}">
     <script type="application/ld+json">${JSON.stringify(markup).replaceAll("<", "\\u003c")}</script>`;
 }
 
