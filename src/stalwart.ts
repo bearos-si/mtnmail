@@ -78,8 +78,10 @@ function assertPasswordSet(
   if (error?.type === "invalidProperties" && Array.isArray(error.properties) && error.properties.includes("secret")
     && typeof error.description === "string") {
     if (/^Password is too weak\.(?:\s|$)/.test(error.description)) {
-      const feedback = error.description.replace("Use a longer keyboard pattern with more turns.", "Try a few unrelated words.");
-      throw new StalwartFailure(400, feedback);
+      const reason = /Short keyboard patterns|Straight rows of keys/.test(error.description)
+        ? "This keyboard pattern is easy to guess."
+        : "This password is too easy to guess.";
+      throw new StalwartFailure(400, `${reason} Try four unrelated words separated by spaces, or generate a random password with a password manager.`);
     }
     const length = /^Password must be (at least|at most) (\d+) characters long\.$/.exec(error.description);
     if (length) {
@@ -95,16 +97,17 @@ function assertPasswordSet(
 export async function readMailboxPasswordPolicy(config: StalwartConfig): Promise<StalwartPasswordPolicy> {
   const { policy } = await jmap(config, [["x:Authentication/get", {
     ids: ["singleton"],
-    properties: ["passwordMinLength", "passwordMinStrength"],
+    properties: ["passwordMinLength", "passwordMaxLength", "passwordMinStrength"],
   }, "policy"]]);
   const settings = lists<MethodResult>(policy)[0];
   const minBytes = settings?.passwordMinLength;
-  const strength = settings?.passwordMinStrength;
+  const maxBytes = settings?.passwordMaxLength;
+  const minStrength = ["zero", "one", "two", "three", "four"].indexOf(String(settings?.passwordMinStrength));
   if (typeof minBytes !== "number" || !Number.isSafeInteger(minBytes) || minBytes < 0
-    || typeof strength !== "string" || !["zero", "one", "two", "three", "four"].includes(strength)) {
+    || typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) || maxBytes < minBytes || minStrength < 0) {
     throw new StalwartFailure(502, "The mail server did not return its password policy.");
   }
-  return { minBytes, requiresStrength: strength !== "zero" };
+  return { minBytes, maxBytes, minStrength };
 }
 
 function createdId(result: MethodResult | undefined, clientId: string): string {

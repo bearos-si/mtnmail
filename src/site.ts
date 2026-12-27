@@ -3,11 +3,12 @@ import MarkdownIt from "markdown-it";
 import type { Subscription } from "./billing.js";
 import { MAX_DOMAINS, TRIAL_DAYS } from "./config.js";
 import { contactLimits, type ContactFields } from "./contact.js";
-import { formFeedback, onboardingHeader, onboardingStyle, setupProgress } from "./onboarding.js";
+import { publicPageHead } from "./discovery.js";
+import { brandLinks, formFeedback, onboardingHeader, onboardingStyle, setupProgress } from "./onboarding.js";
 import { escapeHtml as esc, passwordEye, passwordConfirmationScript } from "./pages.js";
 
 const siteStyle = `
-  .landing, .landing-footer, .contact-section { max-width: 1200px; margin-inline: auto; padding-inline: clamp(16px, 4vw, 42px); }
+  .landing, .landing-footer, .contact-section, .product-details, .site-footer { max-width: 1200px; margin-inline: auto; padding-inline: clamp(16px, 4vw, 42px); }
   .landing {
     padding-block: clamp(40px, 8vw, 100px) clamp(30px, 7vw, 80px); display: grid; align-items: center;
     grid-template-columns: minmax(0, 1.06fr) minmax(0, .94fr); gap: clamp(25px, 6vw, 76px);
@@ -38,6 +39,19 @@ const siteStyle = `
   }
   .landing-footer h2 { font-size: 15px; margin: 0 0 4px; letter-spacing: -.015em; }
   .landing-footer p { margin: 0; color: var(--muted); font-size: 14px; }
+  .product-details { margin-bottom: clamp(38px, 7vw, 78px); }
+  .product-details > div { padding-top: 32px; border-top: 1px solid var(--border); }
+  .product-details h2 { font: 400 clamp(30px, 4.5vw, 46px)/1.1 var(--display); letter-spacing: -.04em; }
+  .product-details dl { display: grid; grid-template-columns: 1fr 1fr; gap: 22px 38px; margin: 0; }
+  .product-details dt { font-weight: 650; }
+  .product-details dd { margin: 6px 0 0; color: var(--muted); }
+  .site-footer { margin-bottom: 32px; }
+  .onboarding .analytics-panel {
+    position: fixed; z-index: 5; inset: auto 16px 16px auto; width: min(400px, calc(100% - 32px));
+    padding: 16px; box-shadow: 0 8px 32px #1e302822;
+  }
+  .analytics-panel p { margin: 6px 0 0; }
+  .onboarding .analytics-panel .actions { margin-top: 12px; }
   .contact-section { padding-block: 0 clamp(38px, 7vw, 78px); scroll-margin-top: 24px; }
   .contact-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: clamp(18px, 6vw, 76px); border-top: 1px solid var(--border); padding-top: clamp(24px, 5vw, 48px); }
   .contact-intro h2 { margin-bottom: 10px; font: 400 clamp(35px, 4.5vw, 52px)/1.03 var(--display); letter-spacing: -.05em; }
@@ -86,7 +100,7 @@ const siteStyle = `
   .agent-doc table { width: 100%; border-collapse: collapse; margin-bottom: 16px; }
   .agent-doc :is(th, td) { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
   @media (max-width: 690px) {
-    .landing, .landing-footer > div, .contact-layout { grid-template-columns: 1fr; }
+    .landing, .landing-footer > div, .contact-layout, .product-details dl { grid-template-columns: 1fr; }
     .sample { min-height: 245px; }
   }
   @media (max-width: 420px) { .contact-fields { grid-template-columns: 1fr; } }
@@ -94,11 +108,28 @@ const siteStyle = `
 
 export const signupPaused = "New account sign-ups are paused.";
 
-function sitePage(title: string, body: string, accountLabel: string, signOut = "", links = ""): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#f5f5ef"><link rel="icon" href="/brand.svg" type="image/svg+xml"><title>${esc(title)}</title><style>${onboardingStyle}${siteStyle}</style></head><body class="onboarding">
+function sitePage(page: string | { head: string; measurementId?: string }, body: string, accountLabel: string, signOut = "", links = ""): string {
+  const head = typeof page === "string" ? `<title>${esc(page)}</title>` : page.head;
+  const measurementId = typeof page === "string" ? undefined : page.measurementId;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#f5f5ef">${brandLinks}${head}<style>${onboardingStyle}${siteStyle}</style></head><body class="onboarding">
     ${onboardingHeader(accountLabel, signOut, links)}
-    ${body}${formFeedback}
+    ${body}${formFeedback}${measurementId ? analyticsPreferences(measurementId) : ""}
   </body></html>`;
+}
+
+function analyticsPreferences(measurementId: string): string {
+  return `<footer class="site-footer">
+    <button id="analytics-settings" class="quiet" type="button" aria-controls="analytics-preferences" aria-expanded="false" hidden>Analytics settings</button>
+  </footer>
+  <aside id="analytics-preferences" class="card analytics-panel" aria-label="Website analytics" tabindex="-1" data-measurement-id="${esc(measurementId)}" hidden>
+    <strong>Website analytics</strong>
+    <p class="meta">Allow Google Analytics cookies to help us understand visits to the public site. You can change your choice in Analytics settings. <a href="https://policies.google.com/technologies/partner-sites" rel="noreferrer">How Google uses this data</a></p>
+    <div class="actions">
+      <button id="analytics-allow" class="secondary" type="button">Allow analytics</button>
+      <button id="analytics-decline" class="secondary" type="button">Decline</button>
+    </div>
+  </aside>
+  <script defer src="/assets/site-analytics.js"></script>`;
 }
 
 export function verificationPage(state: "confirm" | "verified" | "invalid", code = ""): string {
@@ -114,12 +145,12 @@ export function verificationPage(state: "confirm" | "verified" | "invalid", code
 const agentGuideSource = readFileSync(new URL("../docs/agent-setup.md", import.meta.url), "utf8");
 const markdownRenderer = new MarkdownIt({ html: false });
 
-export function agentGuide(publicOrigin: string): { html: string; markdown: string } {
+export function agentGuide(publicOrigin: string, measurementId?: string): { html: string; markdown: string } {
   const markdown = agentGuideSource.replaceAll("https://mtnemail.org", () => publicOrigin);
   const firstSection = markdown.search(/^## /m);
   const intro = markdownRenderer.render(firstSection < 0 ? markdown : markdown.slice(0, firstSection));
   const details = firstSection < 0 ? "" : markdownRenderer.render(markdown.slice(firstSection));
-  const html = sitePage("Connect MTNMail to an AI agent", `<main class="portal-main agent-guide">
+  const html = sitePage({ head: publicPageHead(publicOrigin, "/agents"), measurementId }, `<main class="portal-main agent-guide">
     <div class="portal-heading">
       ${intro}
       <div class="actions">
@@ -148,10 +179,11 @@ export function agentGuide(publicOrigin: string): { html: string; markdown: stri
   return { html, markdown };
 }
 
-export type LandingContact = { values?: ContactFields; error?: string; sent?: boolean; offerEmail?: boolean };
+export type LandingContact = { values?: ContactFields; error?: string; open?: boolean; sent?: boolean; offerEmail?: boolean };
 
 export function landingPage(input: {
-  signupOpen: boolean; signedIn: boolean; stripeMode: "test" | "live" | null; supportAddress: string; contact?: LandingContact;
+  publicOrigin: string; measurementId?: string; signupOpen: boolean; signedIn: boolean;
+  stripeMode: "test" | "live" | null; supportAddress: string; contact?: LandingContact;
 }): string {
   const start = input.signedIn
     ? `<a class="pill" href="/users">Manage domains</a>`
@@ -159,11 +191,12 @@ export function landingPage(input: {
       ? `<a class="pill" href="/users?view=signup">Create an account</a>`
       : `<a class="pill" href="/users">Sign in</a>`;
   const { values, error, sent, offerEmail } = input.contact ?? {};
-  return sitePage("MTNMail | Email for your domain", `<main>
+  const feedbackUrl = input.measurementId ? "/?contact=open#contact" : "#contact";
+  return sitePage({ head: publicPageHead(input.publicOrigin, "/"), measurementId: input.measurementId }, `<main>
     <section class="landing">
       <div>
-        <h1>Email for<br>your domain.</h1>
-        <p class="lede">Connect a domain you own and create email addresses with webmail and a calendar.</p>
+        <h1>Email hosting for<br> your domain.</h1>
+        <p class="lede">MTNMail (Mountain Mail) lets you create email addresses on your own domain. Each mailbox comes with webmail and a calendar.</p>
         ${start}
         ${!input.signedIn && !input.signupOpen ? `<p class="plan-line">${signupPaused}</p>` : ""}
         ${input.stripeMode === "test" ? '<p class="plan-line"><strong>Sandbox preview.</strong> Checkout uses test payments.</p>' : ""}
@@ -176,8 +209,17 @@ export function landingPage(input: {
     </section>
     <div class="landing-footer"><div>
       <section><h2>What you’ll need</h2><p>An existing email address and access to your domain’s DNS settings.</p></section>
-      <section><h2>Using an AI agent?</h2><p><a href="/agents">Read the setup guide</a> to connect it to a mailbox.</p></section>
+      <section><h2>Using an AI agent?</h2><p><a href="/agents">Connect an AI agent to your mailbox</a> using the Model Context Protocol (MCP).</p></section>
     </div></div>
+    <section class="product-details" aria-labelledby="product-heading"><div>
+      <h2 id="product-heading">How MTNMail works</h2>
+      <dl>
+        <div><dt>Can I use a domain I already own?</dt><dd>Yes. Add your domain to MTNMail, publish the DNS records shown during setup, and verify them before creating mailboxes. You can keep your domain with your current registrar.</dd></div>
+        <div><dt>What comes with each mailbox?</dt><dd>Each mailbox has its own email address, inbox, and calendar. Use webmail to send and receive email, manage events, and respond to calendar invitations.</dd></div>
+        <div><dt>What can an AI agent do?</dt><dd>With a mailbox API key, an MCP-compatible agent can search email, prepare drafts, and check your calendar. The <a href="/agents">MTNMail agent setup guide</a> explains the connection and available tools.</dd></div>
+        <div><dt>Is an AI agent required?</dt><dd>Agent access is optional. You can use email and calendar directly in your browser.</dd></div>
+      </dl>
+    </div></section>
     <section class="contact-section" id="contact" aria-labelledby="contact-heading"><div class="contact-layout">
       <div class="contact-intro"><h2 id="contact-heading">Share your feedback</h2>
         <p>Tell the MTNMail team what’s working well and what we could improve.</p>
@@ -185,7 +227,7 @@ export function landingPage(input: {
       <div class="card">
         ${sent ? '<p class="banner" role="status">Thanks for sharing your feedback.</p>' : ""}
         ${error ? `<p class="error" role="alert" tabindex="-1" data-focus-error>${esc(error)}${offerEmail ? ` <a href="mailto:${esc(input.supportAddress)}">Email your feedback</a>.` : ""}</p>` : ""}
-        <form method="post" action="/contact#contact">
+        ${input.measurementId ? `<a class="pill" href="${feedbackUrl}">Open feedback form</a>` : `<form method="post" action="/contact#contact">
           <div class="contact-fields">
             <label>Name<input type="text" name="name" autocomplete="name" maxlength="${contactLimits.name}" value="${esc(values?.name ?? "")}" required></label>
             <label>Email address<input type="email" name="email" autocomplete="email" maxlength="${contactLimits.email}" value="${esc(values?.email ?? "")}" required></label>
@@ -193,10 +235,10 @@ export function landingPage(input: {
           <label class="contact-message">Your feedback<textarea name="message" rows="5" maxlength="${contactLimits.message}" required>${esc(values?.message ?? "")}</textarea></label>
           <div hidden><label>Website<input type="text" name="website" autocomplete="off" tabindex="-1"></label></div>
           <div class="actions"><button type="submit" data-busy="Sending feedback…">Send feedback</button></div>
-        </form>
+        </form>`}
       </div>
     </div></section>
-  </main>`, input.signedIn ? "Domains" : "Account sign in", "", '<a href="#contact">Feedback</a>');
+  </main>`, input.signedIn ? "Domains" : "Account sign in", "", `<a href="${feedbackUrl}">Feedback</a>`);
 }
 
 export type AccountView = "signin" | "signup" | "reset";

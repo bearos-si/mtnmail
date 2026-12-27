@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { freemem, loadavg, totalmem } from "node:os";
 import cookie from "@fastify/cookie";
 import formbody from "@fastify/formbody";
@@ -22,6 +23,7 @@ import * as pages from "./pages.js";
 import { registerProduct } from "./product.js";
 import { agentGuide, landingPage, type LandingContact } from "./site.js";
 import { brandIcon } from "./onboarding.js";
+import { llmsTxt, robotsTxt, sitemapXml } from "./discovery.js";
 import { detectDnsProvider, lookupNameservers, type DnsCredential, type DnsUpdateProgress } from "./dns-provider.js";
 
 type Form = Record<string, string | undefined>;
@@ -56,13 +58,25 @@ function sendError(reply: FastifyReply, error: unknown, json: boolean): FastifyR
   return reply.code(status).type("text/html").send(pages.guestPage("MTNMail", message, "login"));
 }
 
+function registerBrandAssets(app: FastifyInstance): void {
+  app.get("/brand.svg", async (_request, reply) => reply.type("image/svg+xml").send(brandIcon));
+  app.get("/favicon.ico", async (_request, reply) =>
+    reply.type("image/x-icon").send(createReadStream(new URL("./assets/favicon.ico", import.meta.url))));
+  app.get("/apple-touch-icon.png", async (_request, reply) =>
+    reply.type("image/png").send(createReadStream(new URL("./assets/apple-touch-icon.png", import.meta.url))));
+}
+
 export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, trustProxy: ["127.0.0.1", "::1"] });
   const dnsUpdates = new Map<string, DnsUpdateProgress>();
+  const publicPaths = new Set(["/", "/agents", "/agents.md", "/llms.txt", "/robots.txt", "/sitemap.xml", "/brand.svg", "/favicon.ico", "/apple-touch-icon.png"]);
   app.addHook("onRequest", (_request, _reply, done) => scoped({}, done));
   app.addHook("onSend", async (request, reply, payload) => {
     if (request.cookies?.mtnmail_admin || request.cookies?.mtnmail_mail || request.headers.authorization || reply.hasHeader("set-cookie")) {
       reply.header("cache-control", "no-store");
+    }
+    if (reply.statusCode >= 400 || !publicPaths.has(request.routeOptions.url ?? "") || (request.method !== "GET" && request.method !== "HEAD")) {
+      reply.header("x-robots-tag", "noindex");
     }
     return payload;
   });
@@ -90,16 +104,33 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
   });
 
   app.get("/health", async () => ({ ok: true }));
-  app.get("/brand.svg", async (_request, reply) => reply.type("image/svg+xml").send(brandIcon));
-  app.get("/favicon.ico", async (_request, reply) => reply.redirect("/mtnmail/favicon.ico"));
+  registerBrandAssets(app);
+  app.get("/assets/mailbox-password-worker.js", async (_request, reply) =>
+    reply.type("text/javascript; charset=utf-8").send(createReadStream(new URL("./assets/mailbox-password-worker.js", import.meta.url))));
+  app.get("/assets/mailbox-password-score.wasm", async (_request, reply) =>
+    reply.type("application/wasm").send(createReadStream(new URL("./assets/mailbox-password-score.wasm", import.meta.url))));
 
-  const guide = agentGuide(config.publicOrigin);
+  if (config.googleAnalyticsId) {
+    app.get("/assets/site-analytics.js", async (_request, reply) =>
+      reply.type("text/javascript; charset=utf-8").send(createReadStream(new URL("./assets/site-analytics.js", import.meta.url))));
+  }
+  const robots = robotsTxt(config.publicOrigin);
+  const sitemap = sitemapXml(config.publicOrigin);
+  const llms = llmsTxt(config.publicOrigin);
+  app.get("/robots.txt", async (_request, reply) => reply.type("text/plain; charset=utf-8").send(robots));
+  app.get("/sitemap.xml", async (_request, reply) => reply.type("application/xml; charset=utf-8").send(sitemap));
+  app.get("/llms.txt", async (_request, reply) => reply.type("text/plain; charset=utf-8").send(llms));
+  const guide = agentGuide(config.publicOrigin, config.googleAnalyticsId);
   app.get("/agents", async (_request, reply) => reply.type("text/html").send(guide.html));
-  app.get("/agents.md", async (_request, reply) => reply.type("text/markdown; charset=utf-8").send(guide.markdown));
+  const guideCanonical = new URL("/agents", config.publicOrigin).href;
+  app.get("/agents.md", async (_request, reply) =>
+    reply.header("link", `<${guideCanonical}>; rel="canonical"`).type("text/markdown; charset=utf-8").send(guide.markdown));
 
   const renderLanding = async (request: FastifyRequest, reply: FastifyReply, contact?: LandingContact) => {
     const [stripe, session] = await Promise.all([svc.activeStripe(db, config), adminSession(db, request)]);
     return reply.type("text/html").send(landingPage({
+      publicOrigin: config.publicOrigin,
+      measurementId: !session && request.method === "GET" && !contact?.open && !contact?.sent ? config.googleAnalyticsId : undefined,
       signupOpen: await svc.signupIsOpen(db, config, stripe),
       signedIn: Boolean(session),
       stripeMode: stripe ? stripe.mode ?? "test" : null,
@@ -108,7 +139,7 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     }));
   };
   app.get<{ Querystring: { contact?: string } }>("/", (request, reply) =>
-    renderLanding(request, reply, { sent: request.query.contact === "sent" }));
+    renderLanding(request, reply, { open: request.query.contact === "open", sent: request.query.contact === "sent" }));
 
   const contactSent = "/?contact=sent#contact";
   const contactOrigin = new URL(config.publicOrigin).origin;
@@ -638,6 +669,7 @@ export async function buildSuperadmin(db: pg.Pool, agentToken: string, config: C
   app.addHook("onRequest", (_request, _reply, done) => asSystem(done));
   await app.register(cookie);
   await app.register(formbody);
+  registerBrandAssets(app);
   app.setErrorHandler(async (error, request, reply) => {
     const message = error instanceof AppError ? error.message : "Something went wrong.";
     const status = error instanceof AppError ? error.status : 500;
@@ -685,7 +717,7 @@ export async function buildSuperadmin(db: pg.Pool, agentToken: string, config: C
     const body = form(request);
     assertCsrf(session, body.csrf);
     await svc.setBrevoCeiling(db, Number(body.ceiling));
-    return reply.redirect("/");
+    return reply.redirect("/#sending");
   });
 
   app.post("/circuit", async (request, reply) => {
@@ -693,7 +725,7 @@ export async function buildSuperadmin(db: pg.Pool, agentToken: string, config: C
     if (!session) return reply.redirect("/");
     assertCsrf(session, form(request).csrf);
     await svc.setCircuit(db, form(request).open === "1");
-    return reply.redirect("/");
+    return reply.redirect("/#sending");
   });
 
   app.post("/promo-codes", async (request, reply) => {
@@ -782,7 +814,7 @@ export async function buildSuperadmin(db: pg.Pool, agentToken: string, config: C
     assertCsrf(session, body.csrf);
     const params = request.params as { id: string };
     await svc.setAdminStatus(db, params.id, body.status === "suspended" ? "suspended" : "active", body.reason ?? "");
-    return reply.redirect("/");
+    return reply.redirect("/#superadmin-accounts");
   });
 
   app.post("/admins/:id/delete", async (request, reply) => {
@@ -792,7 +824,7 @@ export async function buildSuperadmin(db: pg.Pool, agentToken: string, config: C
     assertCsrf(session, body.csrf);
     const params = request.params as { id: string };
     await svc.deleteAdminAccount(db, params.id, body.reason ?? "", config);
-    return reply.redirect("/");
+    return reply.redirect("/#superadmin-accounts");
   });
 
   return app;

@@ -25,6 +25,7 @@ const config: Config = {
   devTools: true,
   brevoMode: "fake",
   platformDomain: "mtnmail.test",
+  googleAnalyticsId: undefined,
   stalwart: null,
   identity: null,
   stripe: null,
@@ -104,6 +105,49 @@ test("the landing and sign-up pages reflect whether new accounts are open", asyn
   assert.doesNotMatch(page.body, /action="\/users\/session"/);
   const closedLanding = await app.inject({ method: "GET", url: "/" });
   assert.doesNotMatch(closedLanding.body, /href="\/users\?view=signup"/);
+});
+
+test("public discovery uses the configured origin and analytics stays off account and feedback responses", async (t) => {
+  const publicOrigin = "https://mail.example";
+  const site = await buildApp(pool, { ...config, publicOrigin, googleAnalyticsId: "G-FIXTURE000" });
+  t.after(() => site.close());
+  const landing = await site.inject({ url: "/", headers: { host: "alternate.example" } });
+  assert.equal(landing.statusCode, 200);
+  assert.equal(landing.headers["x-robots-tag"], undefined);
+  assert.match(landing.body, /rel="canonical" href="https:\/\/mail\.example\/"/);
+  assert.match(landing.body, /"@type":"WebSite"/);
+  assert.match(landing.body, /data-measurement-id="G-FIXTURE000"/);
+  assert.match(landing.body, /src="\/assets\/site-analytics\.js"/);
+  assert.doesNotMatch(landing.body, /googletagmanager\.com/);
+  assert.match(landing.body, /href="\/\?contact=open#contact"/);
+  assert.doesNotMatch(landing.body, /action="\/contact#contact"/);
+  const feedback = await site.inject("/?contact=open");
+  assert.match(feedback.body, /action="\/contact#contact"/);
+  assert.doesNotMatch(feedback.body, /G-FIXTURE000|\/assets\/site-analytics\.js/);
+
+  const guide = await site.inject("/agents");
+  assert.match(guide.body, /rel="canonical" href="https:\/\/mail\.example\/agents"/);
+  assert.match(guide.body, /"@type":"TechArticle"/);
+  assert.match(guide.body, /src="\/assets\/site-analytics\.js"/);
+  assert.equal((await site.inject("/agents.md")).headers.link, '<https://mail.example/agents>; rel="canonical"');
+
+  const sitemap = await site.inject("/sitemap.xml");
+  assert.match(String(sitemap.headers["content-type"]), /^application\/xml/);
+  assert.deepEqual([...sitemap.body.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1]), [
+    publicOrigin + "/", publicOrigin + "/agents",
+  ]);
+  assert.match((await site.inject("/robots.txt")).body, /^Sitemap: https:\/\/mail\.example\/sitemap\.xml$/m);
+  assert.match((await site.inject("/llms.txt")).body, /https:\/\/mail\.example\/agents\.md/);
+
+  for (const response of [
+    await site.inject("/users?view=signup"),
+    await site.inject("/mail/login?address=example%40mail.example"),
+    await site.inject({ method: "POST", url: "/contact", headers: { origin: "https://other.example" } }),
+  ]) {
+    assert.equal(response.headers["x-robots-tag"], "noindex");
+    assert.doesNotMatch(response.body, /G-FIXTURE000|\/assets\/site-analytics\.js/);
+  }
+  assert.doesNotMatch((await site.inject("/?contact=sent")).body, /G-FIXTURE000/);
 });
 
 test("the public feedback form validates submissions and limits repeated delivery", async () => {
@@ -283,7 +327,10 @@ test("the mailbox creation form requires matching passwords", async () => {
   assert.match(mismatch.body, /name="passwordConfirmation" type="password" autocomplete="new-password" required/);
   assert.match(mismatch.body, /value="support"/);
   assert.match(mismatch.body, /aria-describedby="mailbox-hint" required>/);
-  assert.match(mismatch.body, /<ul id="mailbox-hint"[^>]*>\s*<li>Use at least 8 characters\.<\/li>\s*<li>Type the same password in both boxes\.<\/li>/);
+  assert.match(mismatch.body, /<ul id="mailbox-hint"[^>]*aria-live="polite"[^>]*>/);
+  assert.match(mismatch.body, /<li data-password-length>.*Use at least 8 characters/);
+  assert.match(mismatch.body, /<li data-password-match>.*Confirm your password/);
+  assert.doesNotMatch(mismatch.body, /<li data-password-strength>/);
   assert.match(mismatch.body, /value="Support team"/);
   assert.doesNotMatch(mismatch.body, /mailbox-secret|different-secret/);
   assert.equal((await pool.query("SELECT id FROM mailboxes WHERE address = $1", ["support@owner.example"])).rowCount, 0);
@@ -298,7 +345,7 @@ test("mailbox creation displays the Stalwart policy and explains rejected passwo
   await pool.query("UPDATE domains SET stalwart_id = 'domain-fixture' WHERE id = $1", [domainId]);
 
   const responses: [string, Record<string, unknown>][] = [
-    ["x:Authentication/get", { list: [{ passwordMinLength: 12, passwordMinStrength: "three" }] }],
+    ["x:Authentication/get", { list: [{ passwordMinLength: 12, passwordMaxLength: 96, passwordMinStrength: "three" }] }],
     ["x:Domain/query", { ids: ["domain-fixture"] }],
     ["x:Account/query", { ids: [] }],
     ["x:Account/set", { notCreated: { mailbox: {
@@ -323,6 +370,7 @@ test("mailbox creation displays the Stalwart policy and explains rejected passwo
 
   const stalwart = { url: "http://127.0.0.1:8080", adminUser: "fixture", adminPassword: "fixture" };
   const passwordPolicy = await readMailboxPasswordPolicy(stalwart);
+  assert.deepEqual(passwordPolicy, { minBytes: 12, maxBytes: 96, minStrength: 3 });
   const liveApp = await buildApp(pool, { ...config, stalwart: { ...stalwart, passwordPolicy } });
   t.after(() => liveApp.close());
   const submit = (password: string) => liveApp.inject({
@@ -334,10 +382,12 @@ test("mailbox creation displays the Stalwart policy and explains rejected passwo
   });
   const rejected = await submit("repeat-fixture");
   assert.equal(rejected.statusCode, 400);
-  assert.match(rejected.body, /Password is too weak\. Short keyboard patterns are easy to guess\. Try a few unrelated words\./);
-  assert.match(rejected.body, /<li>Use at least 12 characters\.<\/li>/);
-  assert.match(rejected.body, /Choose a password that’s hard to guess/);
-  assert.doesNotMatch(rejected.body, /invalidProperties|repeat-fixture|\bbytes\b/);
+  assert.match(rejected.body, /This keyboard pattern is easy to guess\. Try four unrelated words separated by spaces, or generate a random password with a password manager\./);
+  assert.match(rejected.body, /data-min-bytes="12" data-max-bytes="96" data-min-strength="3"/);
+  assert.match(rejected.body, /<li data-password-length>.*Use at least 12 characters/);
+  assert.match(rejected.body, /<li data-password-strength>.*Use a password that’s hard to guess/);
+  assert.match(rejected.body, /Try four unrelated words separated by spaces, or use a password manager to generate a password/);
+  assert.doesNotMatch(rejected.body, /Use a longer keyboard pattern|invalidProperties|repeat-fixture/);
   const tooLong = await submit("🦦".repeat(25));
   assert.equal(tooLong.statusCode, 400);
   assert.match(tooLong.body, /This password is too long\. Try a shorter one\./);
@@ -1080,7 +1130,7 @@ test("the superadmin switches new Checkout sessions while both Stripe environmen
   assert.ok(token);
   const headers = { cookie: `mtnmail_super=${token.value}` };
   const dashboard = await superApp.inject({ url: "/", headers });
-  assert.match(dashboard.body, /Current mode <strong>Live/);
+  assert.match(dashboard.body, /Current mode<\/span> <strong class="pill ready">Live<\/strong>/);
   const csrf = /name="csrf" value="([^"]+)"/.exec(dashboard.body)?.[1];
   assert.ok(csrf);
   const switchMode = (mode: string, token = csrf) => superApp.inject({
@@ -1090,7 +1140,7 @@ test("the superadmin switches new Checkout sessions while both Stripe environmen
   assert.equal((await switchMode("test")).statusCode, 503);
   sandboxReady = true;
   assert.equal((await switchMode("test")).statusCode, 302);
-  assert.match((await superApp.inject({ url: "/", headers })).body, /Current mode <strong>Sandbox/);
+  assert.match((await superApp.inject({ url: "/", headers })).body, /Current mode<\/span> <strong class="pill [^"]*">Sandbox<\/strong>/);
   assert.match((await checkout("live")).headers.location ?? "", /billing=mode-changed/);
   assert.equal((await checkout("test")).headers.location, "https://checkout.stripe.com/pay/test");
   assert.deepEqual(checkouts.map((entry) => entry.mode), ["live", "test"]);
@@ -1137,6 +1187,39 @@ test("account deletion disables access during a provider outage and resumes from
   healthy = true;
   await retryAccountDeletions(pool, live);
   assert.equal((await pool.query("SELECT id FROM admins WHERE id = $1", [adminId])).rowCount, 0);
+});
+
+test("the superadmin dashboard groups mailbox addresses under each account’s domains", async (t) => {
+  const primary = await verifiedMailbox("primary@example.com", "primary.example", "hello");
+  const other = await verifiedMailbox("other@example.com", "other.example", "mail");
+  const add = (local: string) => json("POST", `/domains/${primary.domainId}`, primary.auth.cookie, primary.auth.csrf,
+    { action: "mailbox", local, password: "mailbox-secret" });
+  assert.equal((await add("paused")).statusCode, 200);
+  assert.equal((await add("retired")).statusCode, 200);
+  await pool.query("UPDATE mailboxes SET status = 'disabled' WHERE address = 'paused@primary.example'");
+  await pool.query("UPDATE mailboxes SET status = 'deleted' WHERE address = 'retired@primary.example'");
+
+  const superApp = await buildSuperadmin(pool, "fixture-agent", config);
+  t.after(() => superApp.close());
+  const signedOut = await superApp.inject("/");
+  assert.ok(!signedOut.body.includes(primary.address));
+  const logo = await superApp.inject("/brand.svg");
+  assert.equal(logo.statusCode, 200);
+  assert.match(String(logo.headers["content-type"]), /^image\/svg\+xml/);
+  const login = await superApp.inject({ method: "POST", url: "/login", payload: { password: config.superadminPassword } });
+  const token = login.cookies.find(({ name }) => name === "mtnmail_super");
+  assert.ok(token);
+  const page = await superApp.inject({ url: "/", headers: { cookie: `mtnmail_super=${token.value}` } });
+  assert.equal(page.statusCode, 200);
+  const result = await pool.query<{ id: string; email: string }>("SELECT id, email FROM admins");
+  const ids = new Map(result.rows.map(({ email, id }) => [email, id]));
+  const panel = (email: string) => page.body.split(`id="account-domains-${ids.get(email)}" hidden>`)[1]?.split("</div>", 1)[0] ?? "";
+  assert.match(panel("primary@example.com"), /<strong>primary\.example<\/strong>/);
+  assert.ok(panel("primary@example.com").includes(primary.address));
+  assert.ok(panel("primary@example.com").includes("paused@primary.example"));
+  assert.ok(!panel("primary@example.com").includes(other.address));
+  assert.ok(!panel("primary@example.com").includes("retired@primary.example"));
+  assert.ok(panel("other@example.com").includes(other.address));
 });
 
 test("superadmin stays signed in while a sandbox account waits for its cleanup key", async (t) => {

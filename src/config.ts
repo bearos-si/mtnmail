@@ -12,7 +12,8 @@ export type StalwartConfig = {
 
 export type StalwartPasswordPolicy = {
   minBytes: number;
-  requiresStrength: boolean;
+  maxBytes: number;
+  minStrength: number;
 };
 
 export type BrevoConfig = {
@@ -50,6 +51,7 @@ export type Config = {
   databaseUrl: string;
   platformDomain: string;
   publicOrigin: string;
+  googleAnalyticsId?: string;
   dnsEgressIp?: string;
   devTools: boolean;
   publicSignup?: boolean;
@@ -117,6 +119,10 @@ export function loadConfig(): Config {
   }
   const platformDomain = (process.env.MTNMAIL_PLATFORM_DOMAIN ?? "mtnmail.test").toLowerCase();
   const publicOrigin = (process.env.MTNMAIL_PUBLIC_ORIGIN ?? `https://app.${platformDomain}`).replace(/\/$/, "");
+  const googleAnalyticsId = process.env.MTNMAIL_GOOGLE_ANALYTICS_ID?.trim() || undefined;
+  if (googleAnalyticsId && !/^G-[A-Z0-9]{4,20}$/.test(googleAnalyticsId)) {
+    throw new Error("MTNMAIL_GOOGLE_ANALYTICS_ID must be a GA4 Measurement ID starting with G-.");
+  }
   const dnsEgressIp = process.env.MTNMAIL_DNS_EGRESS_IP?.trim() || undefined;
   if (dnsEgressIp && !isIP(dnsEgressIp)) throw new Error("MTNMAIL_DNS_EGRESS_IP must be an IP address.");
   const gateSecret = process.env.MTNMAIL_GATE_SECRET || undefined;
@@ -129,6 +135,7 @@ export function loadConfig(): Config {
     databaseUrl,
     platformDomain,
     publicOrigin,
+    googleAnalyticsId,
     dnsEgressIp,
     devTools: process.env.MTNMAIL_DEV_TOOLS === "1",
     publicSignup: process.env.MTNMAIL_PUBLIC_SIGNUP === undefined ? undefined : process.env.MTNMAIL_PUBLIC_SIGNUP === "1",

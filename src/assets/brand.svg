@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>MTNMail</title>
+  <rect width="64" height="64" rx="16" fill="#194d3c"/>
+  <path fill="#a5d4ba" d="M8 48 16 16 31 30 47 13 56 48H46L42 32 31 44 22 34 18 48Z"/>
+  <path fill="#fffdf0" d="M16 16 31 30 47 13 42 32 31 44 22 34Z"/>
+  <path fill="#d6e8be" d="M16 16 31 30 24.7 37 22 34Z"/>
+</svg>

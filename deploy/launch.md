@@ -17,6 +17,21 @@ The SMTP gate accepts authenticated traffic from the same host. Stalwart handles
 
 The localhost superadmin agent exposes uncertain deliveries through `get_queue`. After checking the provider’s delivery record, use `resolve_delivery` with the queue ID, an `accepted` boolean, and the reason. A released delivery can retry while Stalwart still holds it in its queue.
 
+## Hosted webmail icons
+
+Hosted webmail uses the app’s `/brand.svg` for the logo and browser tab icon. After publishing a webmail build, install MTNMail’s icons over the build’s default icons. Run these commands from the repository root.
+
+```sh
+sudo install -o caddy -g caddy -m 0644 src/assets/brand.svg /var/lib/mtnmail/webui/icon.svg
+sudo install -o caddy -g caddy -m 0644 src/assets/favicon.ico src/assets/apple-touch-icon.png /var/lib/mtnmail/webui/
+```
+
+## Search discovery and website analytics
+
+Set `MTNMAIL_PUBLIC_ORIGIN` to the primary HTTPS site. MTNMail uses it for canonical links, `/sitemap.xml`, and the public agent guide. Keep the sitemap URL advertised in `/robots.txt` accessible. In the Caddy `handle_path /mtnmail/*` block, set `header X-Robots-Tag noindex` on hosted webmail responses.
+
+To enable Google Analytics, set `MTNMAIL_GOOGLE_ANALYTICS_ID` to the public `G-` Measurement ID for the site’s GA4 web stream and restart MTNMail. MTNMail sends public page views after visitors choose **Allow analytics**. The feedback link opens the form on a page without the Google tag. Check the Analytics Realtime report after consenting from a browser on the canonical origin.
+
 ## Calendar invitations
 
 Proxy `/calendar/rsvp` to the same local Stalwart listener as JMAP in the MTNMail Caddy site. Keep the RSVP query intact and set a no-referrer policy because the link contains a guest’s RSVP token.
@@ -24,6 +39,7 @@ Proxy `/calendar/rsvp` to the same local Stalwart listener as JMAP in the MTNMai
 ```caddyfile
 handle /calendar/rsvp {
     header Referrer-Policy no-referrer
+    header X-Robots-Tag noindex
     reverse_proxy 127.0.0.1:8080
 }
 ```

@@ -1,6 +1,11 @@
+import { readFileSync } from "node:fs";
+
 type SetupStage = "account" | "domain" | "dns" | "billing" | "mailbox";
 
-export const brandIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#215440"/><path d="M8 26V14.5l8 6.5 6-8 10 8.5V26a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2Z" fill="none" stroke="#f5f6e9" stroke-width="2" stroke-linejoin="round"/><path d="m8 26 8-5m16 5-10-7" fill="none" stroke="#a9c59b" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+export const brandIcon = readFileSync(new URL("./assets/brand.svg", import.meta.url), "utf8");
+export const brandLinks = `<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48 64x64">
+  <link rel="icon" href="/brand.svg" type="image/svg+xml" sizes="any">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">`;
 
 export const formFeedback = `<div class="visually-hidden" id="form-status" role="status"></div><script>
   document.addEventListener("submit", (event) => {
@@ -38,11 +43,15 @@ export function setupProgress(current: SetupStage, billingEnabled: boolean): str
   }).join("")}</ol>`;
 }
 
-export function onboardingHeader(accountLabel: string, signOut = "", links = ""): string {
+export function portalHeader(links = ""): string {
   return `<header class="portal-header"><div class="portal-nav">
     <a class="portal-brand" href="/"><img src="/brand.svg" width="34" height="34" alt="">MTNMail</a>
-    <nav aria-label="Main">${links}${accountLabel ? `<a href="/users">${accountLabel}</a>` : ""}<a href="/mtnmail/">Webmail</a>${signOut}</nav>
+    ${links ? `<nav aria-label="Main">${links}</nav>` : ""}
   </div></header>`;
+}
+
+export function onboardingHeader(accountLabel: string, signOut = "", links = ""): string {
+  return portalHeader(`${links}${accountLabel ? `<a href="/users">${accountLabel}</a>` : ""}<a href="/mtnmail/">Webmail</a>${signOut}`);
 }
 
 export const onboardingStyle = `

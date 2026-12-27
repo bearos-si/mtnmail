@@ -1,0 +1,17 @@
+[package]
+name = "mailbox-password-score"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+# Match the zxcvbn release in BearMail's Cargo.lock.
+zxcvbn = { version = "=3.1.1", default-features = false, features = ["custom_wasm_env"] }
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true

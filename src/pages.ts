@@ -1,9 +1,10 @@
 import { EXTERNAL_PER_DAY, EXTERNAL_PER_WEEK, TRIAL_DAYS, type StalwartPasswordPolicy } from "./config.js";
 import { providerGuide, type CredentialScheme } from "./dns-guide.js";
 import { relativeHost, type DnsProviderName } from "./dns-provider.js";
-import { formFeedback, onboardingHeader, onboardingStyle, setupProgress } from "./onboarding.js";
+import { brandLinks, formFeedback, onboardingHeader, onboardingStyle, portalHeader, setupProgress } from "./onboarding.js";
 import type { DnsRecord } from "./records.js";
-import type { PromoCodeView } from "./service.js";
+import type { DashboardAdmin, PromoCodeView } from "./service.js";
+import { superadminStyle } from "./superadmin-style.js";
 
 export function escapeHtml(value: string): string {
   return value
@@ -141,7 +142,14 @@ const css = `
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
   form.inline { display: inline; }
   .split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .password-requirements { margin: 8px 0 0; padding-left: 1.2em; }
+  .password-requirements { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 3px; }
+  .password-requirements li { display: flex; align-items: baseline; gap: 8px; }
+  .password-check-icon { flex: 0 0 1em; text-align: center; }
+  .password-check-icon::before { content: "○"; }
+  .password-requirements [data-check-state="pass"] { color: var(--positive, var(--green)); }
+  .password-requirements [data-check-state="pass"] .password-check-icon::before { content: "✓"; }
+  .password-requirements [data-check-state="error"] { color: var(--red); }
+  .password-requirements [data-check-state="error"] .password-check-icon::before { content: "!"; font-weight: 700; }
   .mailbox-passwords { display: grid; gap: 14px; }
   ol.steps { margin: 8px 0 0; padding-left: 1.2em; color: var(--secondary); }
   ol.steps li { margin: 6px 0; }
@@ -150,13 +158,6 @@ const css = `
   .card + .card { margin-top: 12px; }
   .card h2 { margin-top: 0; }
   .card h3 { margin: 18px 0 0; font-size: 17px; letter-spacing: -0.01em; }
-  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 0 0 8px; }
-  .metric { background: var(--card); border-radius: 16px; box-shadow: var(--shadow); padding: 18px; }
-  .metric span { display: block; color: var(--secondary); font-size: 13px; font-weight: 600; }
-  .metric strong { display: block; margin-top: 6px; font-size: 26px; letter-spacing: -0.02em; }
-  .metric p { margin: 4px 0 0; color: var(--secondary); font-size: 13px; }
-  .metric.warn strong { color: var(--amber); }
-  .metric.bad strong { color: var(--red); }
   details { margin-top: 14px; }
   summary { cursor: pointer; font-weight: 600; }
   .dns-methods { position: relative; margin-top: 20px; }
@@ -179,7 +180,7 @@ const css = `
     border-radius: 12px; background: #f0f6ff;
   }
   .dns-activity, #dns-error { scroll-margin-top: 68px; }
-  .dns-activity[hidden], .dns-activity progress[hidden], .dns-activity .dns-spinner[hidden] { display: none; }
+  .dns-activity[hidden], .dns-activity progress[hidden] { display: none; }
   .dns-activity strong { display: block; font-size: 15px; }
   .dns-activity p { margin: 3px 0 0; }
   .dns-activity progress {
@@ -200,13 +201,11 @@ const css = `
     .dns-segments label { transition: none; }
     .dns-activity progress::-webkit-progress-value { transition: none; }
   }
-  input.reason { width: 150px; height: 36px; margin-right: 8px; }
   @media (max-width: 640px) {
     main { width: min(100% - 28px, 760px); padding-top: 24px; }
     h1 { font-size: 28px; }
     .card { padding: 22px 18px; }
     .split { grid-template-columns: 1fr; }
-    .metrics { grid-template-columns: 1fr 1fr; }
     .row { align-items: flex-start; flex-direction: column; }
   }
 `;
@@ -275,18 +274,19 @@ const domainStyle = `
   }
 `;
 
-function page(title: string, body: string, nav = "", theme?: "onboarding"): string {
+function page(title: string, body: string, nav = "", theme?: "onboarding" | "superadmin"): string {
+  const brandedHeader = theme === "superadmin" ? portalHeader(nav) : onboardingHeader(nav ? "" : "Account sign in", nav);
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)}</title>
-  ${theme ? '<link rel="icon" href="/brand.svg" type="image/svg+xml">' : ""}
-  <style>${css}${theme ? onboardingStyle + domainStyle : ""}</style>
+  ${brandLinks}
+  <style>${css}${theme ? onboardingStyle + (theme === "superadmin" ? superadminStyle : domainStyle) : ""}</style>
 </head>
-<body${theme ? ' class="onboarding"' : ""}>
-  ${theme ? onboardingHeader(nav ? "" : "Account sign in", nav) : `<header class="nav"><a class="brand" href="/">MTNMail</a><div>${nav}</div></header>`}
+<body${theme ? ` class="onboarding${theme === "superadmin" ? " superadmin" : ""}"` : ""}>
+  ${theme ? brandedHeader : `<header class="nav"><a class="brand" href="/">MTNMail</a><div>${nav}</div></header>`}
   <main${theme ? ' class="portal-main"' : ""}>${body}</main>${theme ? formFeedback : ""}
 </body>
 </html>`;
@@ -335,21 +335,24 @@ export const passwordConfirmationScript = `<script>
       (field.closest("label") || field).after(toggle);
     });
     if (confirmation) {
-      const feedback = document.createElement("p");
-      feedback.className = "meta password-feedback";
-      feedback.id = "match-" + confirmation.name;
-      feedback.setAttribute("aria-live", "polite");
-      const field = confirmation.closest("[data-password-field]");
-      if (field) field.append(feedback);
-      else (confirmation.closest("label") || confirmation).after(feedback);
+      const check = form.querySelector("[data-password-match]");
+      const feedback = check?.querySelector(".password-check-text") ?? document.createElement("p");
+      if (!check) {
+        feedback.className = "meta password-feedback";
+        feedback.id = "match-" + confirmation.name;
+        feedback.setAttribute("aria-live", "polite");
+        (confirmation.closest("label") || confirmation).after(feedback);
+      }
       confirmation.setAttribute("aria-describedby", feedback.id);
       const mailbox = form.elements.namedItem("local");
       const username = form.elements.namedItem("username");
       const validate = () => {
         const mismatch = confirmation.value && confirmation.value !== password.value;
         confirmation.setCustomValidity(mismatch ? "Passwords must match." : "");
-        feedback.textContent = confirmation.value ? (mismatch ? "Passwords must match." : "Passwords match.") : "";
-        feedback.toggleAttribute("data-invalid", Boolean(mismatch));
+        const message = confirmation.value ? (mismatch ? "Passwords must match." : "Passwords match.") : check ? "Confirm your password" : "";
+        if (feedback.textContent !== message) feedback.textContent = message;
+        if (check) check.dataset.checkState = confirmation.value ? (mismatch ? "error" : "pass") : "";
+        else feedback.toggleAttribute("data-invalid", Boolean(mismatch));
         if (mailbox && username) username.value = mailbox.value.trim().toLowerCase() + username.dataset.domain;
       };
       validate();
@@ -360,6 +363,73 @@ export const passwordConfirmationScript = `<script>
         if (!confirmation.reportValidity()) event.preventDefault();
       });
     }
+  }
+</script>`;
+
+const mailboxPasswordScript = `<script>
+  {
+    const form = document.currentScript.closest("form");
+    const password = form.elements.namedItem("password");
+    const checks = form.querySelector(".password-requirements");
+    const length = checks.querySelector("[data-password-length]");
+    const strength = checks.querySelector("[data-password-strength]");
+    const minBytes = Number(checks.dataset.minBytes);
+    const maxBytes = Number(checks.dataset.maxBytes || Infinity);
+    const minStrength = Number(checks.dataset.minStrength);
+    const minimum = length.querySelector(".password-check-text").textContent;
+    const encoder = new TextEncoder();
+    let worker;
+    let timer;
+    let revision = 0;
+    let unavailable = false;
+
+    const show = (check, state, message) => {
+      check.dataset.checkState = state;
+      const label = check.querySelector(".password-check-text");
+      if (label.textContent !== message) label.textContent = message;
+    };
+    const fallback = () => {
+      unavailable = true;
+      show(strength, "", "Strength is checked when you create the mailbox");
+    };
+    const checkStrength = (candidate, current) => {
+      if (unavailable) return;
+      try {
+        if (!worker) {
+          worker = new Worker("/assets/mailbox-password-worker.js");
+          worker.addEventListener("error", fallback);
+          worker.addEventListener("message", ({ data }) => {
+            if (data.revision !== revision) return;
+            if (data.unavailable) {
+              fallback();
+              return;
+            }
+            const strong = data.score >= minStrength;
+            show(strength, strong ? "pass" : "error", strong ? "Password is strong enough" : "Too easy to guess");
+          });
+        }
+        show(strength, "", "Checking strength…");
+        worker.postMessage({ password: candidate, revision: current });
+      } catch {
+        fallback();
+      }
+    };
+    const checkPassword = () => {
+      const candidate = password.value;
+      const bytes = encoder.encode(candidate).length;
+      const current = ++revision;
+      clearTimeout(timer);
+      const longEnough = candidate.length >= password.minLength && bytes >= minBytes;
+      const tooLong = bytes > maxBytes;
+      if (tooLong) show(length, "error", "Too long. Try a shorter password");
+      else if (longEnough) show(length, "pass", "Length meets the requirement");
+      else show(length, "", minimum);
+      if (!strength || unavailable) return;
+      show(strength, "", "Use a password that’s hard to guess");
+      if (longEnough && !tooLong) timer = setTimeout(() => checkStrength(candidate, current), 220);
+    };
+    password.addEventListener("input", checkPassword);
+    checkPassword();
   }
 </script>`;
 
@@ -519,11 +589,12 @@ export function domainPage(input: {
             <input id="mailbox-password" name="password" type="password" autocomplete="new-password" minlength="8" aria-describedby="mailbox-hint" required>
             ${passwordEye("mailbox-password", "mailbox password")}
           </div>
-          <ul id="mailbox-hint" class="meta password-requirements">
-            <li>Use at least ${passwordLengthHint} characters.</li>
-            ${passwordPolicy?.requiresStrength ? "<li>Choose a password that’s hard to guess. Try a few unrelated words and skip patterns like “qwerty.”</li>" : ""}
-            <li>Type the same password in both boxes.</li>
+          <ul id="mailbox-hint" class="meta password-requirements" aria-live="polite" data-min-bytes="${passwordPolicy?.minBytes ?? 8}" data-max-bytes="${passwordPolicy?.maxBytes ?? ""}" data-min-strength="${passwordPolicy?.minStrength ?? 0}">
+            <li data-password-length><span class="password-check-icon" aria-hidden="true"></span><span class="password-check-text">Use at least ${passwordLengthHint} characters</span></li>
+            ${passwordPolicy?.minStrength ? `<li data-password-strength><span class="password-check-icon" aria-hidden="true"></span><span class="password-check-text">Use a password that’s hard to guess</span></li>` : ""}
+            <li data-password-match><span class="password-check-icon" aria-hidden="true"></span><span class="password-check-text" id="mailbox-match-hint">Confirm your password</span></li>
           </ul>
+          ${passwordPolicy?.minStrength ? `<p class="meta">Try four unrelated words separated by spaces, or use a password manager to generate a password.</p>` : ""}
         </div>
         <div data-password-field>
           <label for="mailbox-confirm-password">Confirm password</label>
@@ -538,6 +609,7 @@ export function domainPage(input: {
       <p class="meta" id="sender-name-hint">Recipients see this name in their inbox. Leave it blank to use the email address.</p>
       <div class="actions"><button type="submit" data-busy="Creating mailbox…">Create mailbox</button></div>
       ${passwordConfirmationScript}
+      ${mailboxPasswordScript}
     </form>`;
   const sendLimit = `<p class="meta send-limit">Each mailbox can send ${EXTERNAL_PER_DAY} external messages a day and ${EXTERNAL_PER_WEEK} a week.</p>`;
   const mailboxSetup = input.mailboxes.length && !input.promoGrant
@@ -710,7 +782,7 @@ const dnsSetupScript = `<script>
   let pollTimer;
   let pollVersion = 0;
 
-  function showActivity(title, detail, progress, busy = true) {
+  function showActivity(title, detail, progress) {
     const activity = document.getElementById("dns-activity");
     if (!activity) return;
     const titleLine = document.getElementById("dns-activity-title");
@@ -718,7 +790,6 @@ const dnsSetupScript = `<script>
     const bar = document.getElementById("dns-activity-progress");
     if (titleLine.textContent !== title) titleLine.textContent = title;
     if (detailLine.textContent !== detail) detailLine.textContent = detail;
-    activity.querySelector(".dns-spinner").hidden = !busy;
     bar.hidden = !progress;
     if (progress) {
       bar.max = progress.total;
@@ -797,9 +868,9 @@ const dnsSetupScript = `<script>
     }
     if (submitting || !errorLine.hidden) return;
     if (status.dnsVerified) {
-      showActivity("Checking outgoing mail", "Your DNS records match. You can leave this page while we keep checking.", null, false);
+      showActivity("Checking outgoing mail", "Your DNS records match. You can leave this page while we keep checking.");
     } else if (status.dnsStarted) {
-      showActivity("Waiting for DNS records", "Check any pending records below. You can leave this page while we keep checking.", null, false);
+      showActivity("Waiting for DNS records", "Check any pending records below. You can leave this page while we keep checking.");
     } else {
       document.getElementById("dns-activity").hidden = true;
     }
@@ -994,105 +1065,175 @@ export function superPage(input: {
   verifyingDomains: number;
   promoCodes: PromoCodeView[];
   stripe?: { mode: "live" | "test" | null; liveConfigured: boolean; sandboxConfigured: boolean; sandboxSignupAllowed: boolean };
-  admins: { id: string; email: string; status: string; deleting: boolean; domains: number; mailboxes: number; created_at: Date }[];
+  admins: DashboardAdmin[];
   events: { event_type: string; sender: string | null; created_at: Date }[];
   audit: { actor: string; action: string; object_id: string | null; detail: string; created_at: Date }[];
 }): string {
+  const error = input.error ? `<p class="error" role="alert" tabindex="-1" data-focus-error>${escapeHtml(input.error)}</p>` : "";
   if (!input.signedIn) {
     return page(
-      "Superadmin",
-      `<section class="narrow">${input.error ? `<p class="error">${escapeHtml(input.error)}</p>` : ""}
+      "Superadmin sign-in | MTNMail",
+      `<section class="narrow">
+        <div class="portal-heading">
+          <h1>Superadmin sign-in</h1>
+          <p>Use the superadmin password to manage MTNMail. Local access only.</p>
+        </div>
         <div class="card">
-          <p class="eyebrow">Local only</p>
-          <h1>Superadmin</h1>
-          <p class="lede">This portal controls signup, the send circuit, Brevo limits, and account suspension. The agent API on this machine can do the same with a bearer token.</p>
-          <form method="post" action="/login"><label>Password</label><input type="password" name="password" required><div class="actions"><button class="block" type="submit">Sign in</button></div></form>
+          ${error}
+          <form method="post" action="/login">
+            <label for="superadmin-password">Password</label>
+            <div class="password-control">
+              <input id="superadmin-password" type="password" name="password" autocomplete="current-password" required>
+              ${passwordEye("superadmin-password", "password")}
+            </div>
+            <div class="actions"><button class="block" type="submit" data-busy="Signing in…">Sign in</button></div>
+            ${passwordConfirmationScript}
+          </form>
         </div>
       </section>`,
+      "",
+      "superadmin",
     );
   }
   const formatTime = (value: Date) => `${value.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  const csrf = escapeHtml(input.csrf);
   const active = input.admins.filter((admin) => admin.status === "active").length;
   const suspended = input.admins.filter((admin) => admin.status === "suspended").length;
   const accountRows = input.admins
     .map(
-      (admin) => `<div class="row">
-        <div class="stack"><strong>${escapeHtml(admin.email)}</strong><span class="meta">${admin.domains} domains · ${admin.mailboxes} addresses · joined ${formatTime(admin.created_at)}</span></div>
-        <div class="toolbar">
-          <span class="pill ${admin.status === "active" ? "ready" : ""}">${admin.deleting ? "Deletion pending" : escapeHtml(admin.status)}</span>
-          ${admin.deleting ? '<span class="meta">Account access is disabled. Cleanup retries automatically.</span>' : `
-          <form class="inline" method="post" action="/admins/${admin.id}"><input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}"><input type="hidden" name="status" value="${admin.status === "active" ? "suspended" : "active"}"><input class="reason" name="reason" placeholder="Reason" autocomplete="off"><button class="secondary" type="submit">${admin.status === "active" ? "Suspend" : "Restore"}</button></form>
-          <form class="inline" method="post" action="/admins/${admin.id}/delete" onsubmit="return confirm('Delete this account, its domains, addresses, mail, billing, and sign-in identity? The email and domain can then be registered again.');"><input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}"><input class="reason" name="reason" placeholder="Reason" required autocomplete="off"><button class="secondary danger" type="submit">Delete</button></form>`}
+      (admin) => `<div class="row account-row">
+        <div class="account-overview">
+          <button class="secondary account-toggle" type="button" aria-label="Domains and addresses for ${escapeHtml(admin.email)}" aria-expanded="false" aria-controls="account-domains-${escapeHtml(admin.id)}">+</button>
+          <div class="stack"><strong>${escapeHtml(admin.email)}</strong><span class="meta">${admin.domains} ${admin.domains === 1 ? "domain" : "domains"} · ${admin.mailboxes} active ${admin.mailboxes === 1 ? "address" : "addresses"} · joined ${formatTime(admin.created_at)}</span></div>
         </div>
+        <span class="pill ${admin.deleting ? "paused" : admin.status === "active" ? "ready" : ""}">${admin.deleting ? "Deletion pending" : admin.status === "active" ? "Active" : "Suspended"}</span>
+        <div class="account-domains" id="account-domains-${escapeHtml(admin.id)}" hidden>
+          ${admin.domain_details.length ? `<ul>${admin.domain_details.map((domain) => `<li>
+            <strong>${escapeHtml(domain.name)}</strong>
+            ${domain.mailboxes.length ? `<ul>${domain.mailboxes.map((mailbox) => `<li>${escapeHtml(mailbox.address)}${mailbox.status === "disabled" ? ' <span class="meta">(disabled)</span>' : ""}</li>`).join("")}</ul>` : '<p class="meta">No mailbox addresses.</p>'}
+          </li>`).join("")}</ul>` : '<p class="meta">No domains yet.</p>'}
+        </div>
+        ${admin.deleting ? '<p class="meta account-pending">Account access is disabled. Cleanup retries automatically.</p>' : `<details class="account-management">
+          <summary>Manage account<span class="visually-hidden"> ${escapeHtml(admin.email)}</span></summary>
+          <div class="split">
+            <form method="post" action="/admins/${escapeHtml(admin.id)}">
+              <input type="hidden" name="csrf" value="${csrf}">
+              <input type="hidden" name="status" value="${admin.status === "active" ? "suspended" : "active"}">
+              <label>Audit note <span class="meta">(optional)</span><input type="text" name="reason" autocomplete="off"></label>
+              <p class="meta">${admin.status === "active" ? "Suspending pauses this account’s outbound mail." : "Restoring lets this account send again."}</p>
+              <div class="actions"><button class="secondary" type="submit" data-busy="Saving…">${admin.status === "active" ? "Suspend account" : "Restore account"}</button></div>
+            </form>
+            <form method="post" action="/admins/${escapeHtml(admin.id)}/delete" onsubmit="return confirm('Delete this account, its domains, addresses, mail, billing, and sign-in identity? The email and domain can then be registered again.');">
+              <input type="hidden" name="csrf" value="${csrf}">
+              <label>Deletion reason <span class="meta">(required)</span><input type="text" name="reason" required autocomplete="off"></label>
+              <p class="meta">Deletes this account and its mailboxes permanently.</p>
+              <div class="actions"><button class="secondary danger" type="submit" data-busy="Deleting…">Delete account</button></div>
+            </form>
+          </div>
+        </details>`}
       </div>`,
     )
     .join("");
   const events = input.events
-    .map((event) => `<div class="row"><div class="stack"><strong>${escapeHtml(event.event_type)}</strong><span class="meta">${escapeHtml(event.sender ?? "unknown sender")} · ${formatTime(event.created_at)}</span></div></div>`)
+    .map((event) => `<li><strong>${escapeHtml(event.event_type)}</strong><span class="meta">${escapeHtml(event.sender ?? "Unknown sender")} · ${formatTime(event.created_at)}</span></li>`)
     .join("");
   const audit = input.audit
-    .map((entry) => `<div class="row"><div class="stack"><strong>${escapeHtml(entry.action)}</strong><span class="meta">${escapeHtml(entry.actor)}${entry.object_id ? ` · ${escapeHtml(entry.object_id)}` : ""}${entry.detail ? ` · ${escapeHtml(entry.detail)}` : ""} · ${formatTime(entry.created_at)}</span></div></div>`)
+    .map((entry) => `<li><strong>${escapeHtml(entry.action)}</strong><span class="meta">${escapeHtml(entry.actor)}${entry.object_id ? ` · ${escapeHtml(entry.object_id)}` : ""}${entry.detail ? ` · ${escapeHtml(entry.detail)}` : ""} · ${formatTime(entry.created_at)}</span></li>`)
     .join("");
   const ceilingValue = input.ceiling === "not set" ? "" : escapeHtml(input.ceiling);
-  const promoRows = input.promoCodes.map((promo) => `<li><strong>${escapeHtml(promo.code)}</strong> · ${escapeHtml(promo.starts_on)} through ${escapeHtml(promo.ends_on)} · ${escapeHtml(promo.status)}</li>`).join("");
+  const promoRows = input.promoCodes.map((promo) => `<li><span><strong>${escapeHtml(promo.code)}</strong><br><span class="meta">${escapeHtml(promo.starts_on)} through ${escapeHtml(promo.ends_on)}</span></span><span class="pill ${promo.status === "Active" ? "ready" : "neutral"}">${escapeHtml(promo.status)}</span></li>`).join("");
   const stripe = input.stripe;
   const stripeControl = stripe ? `<section class="card" id="stripe-mode">
     <h2>Stripe billing</h2>
-    <p>Current mode <strong>${stripe.mode === "live" ? "Live" : stripe.mode === "test" ? "Sandbox" : "Unconfigured"}</strong></p>
-    <p>New Checkout sessions use the selected mode. Existing subscriptions stay in the Stripe environment where they were created.</p>
-    ${!stripe.sandboxSignupAllowed ? '<p class="quiet">Public signup pauses in Sandbox unless an HTTPS test signup origin is configured.</p>' : ""}
+    <p class="service-status"><span>Current mode</span> <strong class="pill ${stripe.mode === "live" ? "ready" : stripe.mode === "test" ? "" : "neutral"}">${stripe.mode === "live" ? "Live" : stripe.mode === "test" ? "Sandbox" : "Unconfigured"}</strong></p>
+    <p class="meta">The selected mode applies to new Checkout sessions. Existing subscriptions use their original Stripe environment.</p>
+    ${!stripe.sandboxSignupAllowed ? '<p class="meta">Public signup pauses in Sandbox unless an HTTPS test signup origin is configured.</p>' : ""}
     <form method="post" action="/stripe-mode">
-      <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
+      <input type="hidden" name="csrf" value="${csrf}">
       <label for="stripe-environment">Billing environment</label>
       <select id="stripe-environment" name="mode" required>
         <option value="live"${stripe.mode === "live" ? " selected" : ""}${stripe.liveConfigured ? "" : " disabled"}>Live · real payments</option>
         <option value="test"${stripe.mode === "test" ? " selected" : ""}${stripe.sandboxConfigured ? "" : " disabled"}>Sandbox · test payments</option>
       </select>
-      <div class="actions"><button type="submit"${stripe.liveConfigured && stripe.sandboxConfigured ? "" : " disabled"}>Save billing mode</button></div>
-      ${stripe.liveConfigured && stripe.sandboxConfigured ? "" : '<p class="quiet">Configure both Stripe environments on the server to enable switching.</p>'}
+      <div class="actions"><button type="submit" data-busy="Saving billing mode…"${stripe.liveConfigured && stripe.sandboxConfigured ? "" : " disabled"}>Save billing mode</button></div>
+      ${stripe.liveConfigured && stripe.sandboxConfigured ? "" : '<p class="meta control-detail">Configure both Stripe environments on the server to enable switching.</p>'}
     </form>
   </section>` : "";
   return page(
-    "Superadmin",
-    `<p class="eyebrow">System</p>
-    <h1>MTNMail operations</h1>
-    <p class="lede">Capacity, outbound controls, accounts, and recent abuse or admin activity.</p>
-    ${input.error ? `<p class="error">${escapeHtml(input.error)}</p>` : ""}
-    <div class="metrics">
-      <div class="metric ${input.circuitOpen ? "bad" : input.full || input.tight ? "warn" : ""}"><span>Sending</span><strong>${input.circuitOpen ? "Paused" : "Open"}</strong><p>${input.circuitOpen ? "Circuit breaker is open" : input.full ? "New addresses paused" : input.tight ? "Close to disk capacity" : "Outbound controls are live"}</p></div>
-      <div class="metric"><span>Disk used</span><strong>${escapeHtml(input.used)} of ${escapeHtml(input.total)}</strong><p>Mailbox storage</p></div>
-      <div class="metric"><span>Accounts</span><strong>${input.admins.length}</strong><p>${active} active · ${suspended} suspended · ${input.verifyingDomains} domains verifying</p></div>
-      <div class="metric"><span>Brevo ceiling</span><strong>${escapeHtml(input.ceiling)}</strong><p>Platform send cap is 70%</p></div>
-    </div>
-    <div class="card">
-      <h2>Sending controls</h2>
-      <p><span class="pill ${input.circuitOpen ? "" : "ready"}">Circuit ${input.circuitOpen ? "open" : "closed"}</span> <span class="meta">Open pauses outbound mail without deleting queued work.</span></p>
-      <form method="post" action="/circuit"><input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}"><input type="hidden" name="open" value="${input.circuitOpen ? "0" : "1"}"><button type="submit">${input.circuitOpen ? "Close circuit" : "Open circuit"}</button></form>
-      <form method="post" action="/ceiling"><input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}"><label>Brevo account daily ceiling</label><input name="ceiling" inputmode="numeric" value="${ceilingValue}" placeholder="1000" required><div class="actions"><button type="submit">Save ceiling</button></div><p class="quiet">Public signup stays closed until this number is saved. The platform send cap is 70 percent of it.</p></form>
-      <details><summary>Brevo webhook path</summary><p class="mono">${escapeHtml(input.webhookPath)}</p><p class="quiet">Brevo posts send events to this path. Requests without the secret are rejected.</p></details>
-    </div>
-    ${stripeControl}
-    <section class="card" id="promo-codes">
-      <h2>Promo codes</h2>
-      <p>A valid code covers one mailbox each time it’s used. Users can redeem it through the last day in UTC. Mailboxes created with a code stay covered.</p>
-      <form method="post" action="/promo-codes">
-        <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
-        <label for="promo-admin-code">Code</label><input id="promo-admin-code" name="code" type="text" maxlength="64" pattern="[A-Za-z0-9_\\-]+" autocomplete="off" spellcheck="false" placeholder="WELCOME2026" required>
-        <div class="split">
-          <div><label for="promo-start">First day</label><input id="promo-start" name="startsOn" type="date" required></div>
-          <div><label for="promo-end">Last day</label><input id="promo-end" name="endsOn" type="date" required></div>
-        </div>
-        <div class="actions"><button type="submit">Save promo code</button><span class="meta">Save the same code again to change its dates.</span></div>
-      </form>
-      ${promoRows ? `<ul class="steps">${promoRows}</ul>` : ""}
+    "Superadmin | MTNMail",
+    `<div class="portal-heading"><h1>MTNMail operations</h1></div>
+    ${error}
+    <section class="metrics" aria-label="System status">
+      <div class="metric ${input.circuitOpen ? "bad" : ""}"><span>Outbound mail</span><strong>${input.circuitOpen ? "Paused" : "Enabled"}</strong><p>${input.circuitOpen ? "Outgoing messages stay queued" : "Daily sending limits apply"}</p></div>
+      <div class="metric ${input.full || input.tight ? "warn" : ""}"><span>Disk used</span><strong>${escapeHtml(input.used)} of ${escapeHtml(input.total)}</strong><p>${input.full ? "New addresses paused" : input.tight ? "Close to disk capacity" : "Mailbox storage"}</p></div>
+      <div class="metric"><span>Accounts</span><strong>${input.admins.length}</strong><p>${active} active · ${suspended} suspended · ${input.verifyingDomains} ${input.verifyingDomains === 1 ? "domain" : "domains"} verifying</p></div>
+      <div class="metric"><span>Brevo daily ceiling</span><strong>${escapeHtml(input.ceiling === "not set" ? "Not set" : input.ceiling)}</strong><p>MTNMail uses up to 70%</p></div>
     </section>
-    <h2>Accounts</h2>
-    <p class="lede">Suspending an account pauses its outbound mail. The reason is written to the audit log.</p>
-    <div class="group">${accountRows || `<div class="row"><span class="meta">No accounts.</span></div>`}</div>
-    <h2>Recent Brevo events</h2>
-    <div class="group">${events || `<div class="row"><span class="meta">None</span></div>`}</div>
-    <h2>Recent admin actions</h2>
-    <div class="group">${audit || `<div class="row"><span class="meta">None</span></div>`}</div>`,
+    <nav class="operations-nav" aria-label="Dashboard sections">
+      <a href="#accounts">Accounts</a><a href="#sending">Sending</a>
+      ${stripe ? '<a href="#stripe-mode">Billing</a>' : ""}
+      <a href="#promo-codes">Promo codes</a><a href="#activity">Activity</a>
+    </nav>
+    <div class="operations-sections">
+      <section class="card" id="accounts">
+        <h2>Accounts</h2>
+        <div class="account-list" id="superadmin-accounts">${accountRows || '<p class="meta">No accounts yet.</p>'}</div>
+      </section>
+      <div class="${stripe ? "operations-grid" : ""}">
+        <section class="card" id="sending">
+          <h2>Sending controls</h2>
+          <p class="service-status"><span>Outbound mail</span> <strong class="pill ${input.circuitOpen ? "paused" : "ready"}">${input.circuitOpen ? "Paused" : "Enabled"}</strong></p>
+          <p class="meta">Pausing holds outgoing messages in the queue.</p>
+          <form method="post" action="/circuit">
+            <input type="hidden" name="csrf" value="${csrf}">
+            <input type="hidden" name="open" value="${input.circuitOpen ? "0" : "1"}">
+            <button type="submit"${input.circuitOpen ? "" : ' class="secondary"'} data-busy="${input.circuitOpen ? "Resuming…" : "Pausing…"}">${input.circuitOpen ? "Resume outbound mail" : "Pause outbound mail"}</button>
+          </form>
+          <form method="post" action="/ceiling" class="service-setting">
+            <input type="hidden" name="csrf" value="${csrf}">
+            <label for="brevo-ceiling">Brevo daily ceiling</label>
+            <input id="brevo-ceiling" type="text" name="ceiling" inputmode="numeric" value="${ceilingValue}" placeholder="1000" aria-describedby="brevo-ceiling-help" required>
+            <p class="meta control-detail" id="brevo-ceiling-help">Enter your Brevo account’s daily limit. MTNMail uses up to 70% of it. Signup requires a saved ceiling.</p>
+            <div class="actions"><button type="submit" data-busy="Saving ceiling…">Save ceiling</button></div>
+          </form>
+          <details><summary>Brevo webhook path</summary><p class="mono">${escapeHtml(input.webhookPath)}</p></details>
+        </section>
+        ${stripeControl}
+      </div>
+      <section class="card" id="promo-codes">
+        <h2>Promo codes</h2>
+        <p class="meta">Each redemption covers one mailbox. Users can redeem a code through its last day in UTC. Mailboxes stay covered after the code expires.</p>
+        <form method="post" action="/promo-codes">
+          <input type="hidden" name="csrf" value="${csrf}">
+          <div class="promo-fields">
+            <div><label for="promo-admin-code">Code</label><input id="promo-admin-code" name="code" type="text" maxlength="64" pattern="[A-Za-z0-9_\\-]+" autocomplete="off" spellcheck="false" placeholder="WELCOME2026" required></div>
+            <div><label for="promo-start">First day</label><input id="promo-start" name="startsOn" type="date" required></div>
+            <div><label for="promo-end">Last day</label><input id="promo-end" name="endsOn" type="date" required></div>
+          </div>
+          <div class="actions"><button type="submit" data-busy="Saving code…">Save promo code</button><span class="meta">Save the same code again to change its dates.</span></div>
+        </form>
+        ${promoRows ? `<ul class="promo-list">${promoRows}</ul>` : '<p class="meta control-detail">No promo codes yet.</p>'}
+      </section>
+      <section class="operations-grid" id="activity" aria-label="Recent activity">
+        <div class="card"><h2>Recent Brevo events</h2>${events ? `<ul class="activity-list">${events}</ul>` : '<p class="meta">No recent events.</p>'}</div>
+        <div class="card"><h2>Recent admin actions</h2>${audit ? `<ul class="activity-list">${audit}</ul>` : '<p class="meta">No recent actions.</p>'}</div>
+      </section>
+    </div>
+    <footer class="operations-footer">
+      <details><summary>Local agent API</summary><p class="meta">The agent API uses a bearer token and is available on this machine.</p></details>
+    </footer>
+    <script>
+      document.getElementById("superadmin-accounts").addEventListener("click", (event) => {
+        const button = event.target.closest(".account-toggle");
+        if (!button) return;
+        const panel = document.getElementById(button.getAttribute("aria-controls"));
+        const expanded = panel.hidden;
+        panel.hidden = !expanded;
+        button.setAttribute("aria-expanded", String(expanded));
+        button.textContent = expanded ? "−" : "+";
+      });
+    </script>`,
     signOut(input.csrf, "/logout"),
+    "superadmin",
   );
 }

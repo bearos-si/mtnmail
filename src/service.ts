@@ -1500,8 +1500,9 @@ export async function superadminView(db: Db): Promise<Record<string, unknown>> {
   };
 }
 
-type DashboardAdmin = {
+export type DashboardAdmin = {
   id: string; email: string; status: string; deleting: boolean; domains: number; mailboxes: number; created_at: Date;
+  domain_details: { name: string; mailboxes: { address: string; status: string }[] }[];
 };
 
 export async function dashboard(db: Db): Promise<{
@@ -1521,7 +1522,14 @@ export async function dashboard(db: Db): Promise<{
     `SELECT a.id, a.email, a.status, a.created_at,
             EXISTS (SELECT 1 FROM account_deletions j WHERE j.admin_id = a.id) AS deleting,
             (SELECT count(*)::int FROM domains d WHERE d.admin_id = a.id AND d.state <> 'removed') AS domains,
-            (SELECT count(*)::int FROM mailboxes m WHERE m.admin_id = a.id AND m.status = 'active') AS mailboxes
+            (SELECT count(*)::int FROM mailboxes m WHERE m.admin_id = a.id AND m.status = 'active') AS mailboxes,
+            COALESCE((
+              SELECT jsonb_agg(jsonb_build_object('name', d.name, 'mailboxes', COALESCE((
+                SELECT jsonb_agg(jsonb_build_object('address', m.address, 'status', m.status) ORDER BY m.address)
+                FROM mailboxes m WHERE m.domain_id = d.id AND m.admin_id = a.id AND m.status <> 'deleted'
+              ), '[]'::jsonb)) ORDER BY d.name)
+              FROM domains d WHERE d.admin_id = a.id AND d.state <> 'removed'
+            ), '[]'::jsonb) AS domain_details
      FROM admins a ORDER BY a.created_at DESC LIMIT 100`,
   );
   const verifying = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM domains WHERE state = 'verifying'");
