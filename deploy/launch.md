@@ -19,7 +19,7 @@ The localhost superadmin agent exposes uncertain deliveries through `get_queue`.
 
 ## Hosted webmail icons
 
-Hosted webmail uses the app’s `/brand.svg` for the logo and browser tab icon. After publishing a webmail build, install MTNMail’s icons over the build’s default icons. Run these commands from the repository root.
+Hosted webmail uses the app’s `/brand.svg` for the logo, `/favicon.png` for browser tabs, and `/safari-pinned-tab.svg` for pinned tabs. After publishing a webmail build, install MTNMail’s icons over the build’s default icons. Run these commands from the repository root.
 
 ```sh
 sudo install -o caddy -g caddy -m 0644 src/assets/brand.svg /var/lib/mtnmail/webui/icon.svg

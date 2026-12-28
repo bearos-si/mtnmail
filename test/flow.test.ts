@@ -125,12 +125,16 @@ test("public discovery uses the configured origin and analytics stays off accoun
   assert.deepEqual([preview.rawPayload.readUInt32BE(16), preview.rawPayload.readUInt32BE(20)], [1200, 600]);
   const previewHead = await site.inject({ method: "HEAD", url: "/mtnmail-social.png" });
   assert.equal(Number(previewHead.headers["content-length"]), preview.rawPayload.length);
-  assert.match(landing.body, /rel="icon" href="\/favicon\.ico\?v=2"/);
-  assert.match(landing.body, /rel="icon" href="\/favicon-32\.png\?v=2" type="image\/png" sizes="32x32"/);
-  const favicon = await site.inject("/favicon-32.png?v=2");
+  assert.deepEqual(landing.body.match(/<link rel="icon"[^>]*>/g), [
+    '<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">',
+  ]);
+  const favicon = await site.inject("/favicon.png");
   assert.equal(favicon.statusCode, 200);
   assert.equal(favicon.headers["content-type"], "image/png");
   assert.equal(favicon.headers["x-robots-tag"], undefined);
+  assert.deepEqual([favicon.rawPayload.readUInt32BE(16), favicon.rawPayload.readUInt32BE(20)], [32, 32]);
+  assert.deepEqual((await site.inject("/favicon-32.png?v=2")).rawPayload, favicon.rawPayload);
+  assert.equal((await site.inject("/favicon.ico")).headers["content-type"], "image/x-icon");
   assert.match(landing.body, /rel="mask-icon" href="\/safari-pinned-tab\.svg" color="#194d3c"/);
   const pinnedIcon = await site.inject("/safari-pinned-tab.svg");
   assert.equal(pinnedIcon.statusCode, 200);

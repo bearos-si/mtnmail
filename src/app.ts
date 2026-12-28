@@ -22,7 +22,6 @@ import { handleMcp } from "./mcp.js";
 import * as pages from "./pages.js";
 import { registerProduct } from "./product.js";
 import { agentGuide, landingPage, type LandingContact } from "./site.js";
-import { brandIcon } from "./onboarding.js";
 import { llmsTxt, robotsTxt, sitemapXml } from "./discovery.js";
 import { detectDnsProvider, lookupNameservers, type DnsCredential, type DnsUpdateProgress } from "./dns-provider.js";
 
@@ -58,18 +57,23 @@ function sendError(reply: FastifyReply, error: unknown, json: boolean): FastifyR
   return reply.code(status).type("text/html").send(pages.guestPage("MTNMail", message, "login"));
 }
 
-const brandAssetTypes = {
-  "/favicon.ico": "image/x-icon",
-  "/favicon-32.png": "image/png",
-  "/apple-touch-icon.png": "image/png",
-  "/safari-pinned-tab.svg": "image/svg+xml",
-  "/mtnmail-social.png": "image/png",
+function brandAsset(file: string, type: string) {
+  return { type, image: readFileSync(new URL(`./assets/${file}`, import.meta.url)) };
+}
+
+const tabIcon = brandAsset("favicon-32.png", "image/png");
+const brandAssets = {
+  "/brand.svg": brandAsset("brand.svg", "image/svg+xml"),
+  "/favicon.png": tabIcon,
+  "/favicon-32.png": tabIcon,
+  "/favicon.ico": brandAsset("favicon.ico", "image/x-icon"),
+  "/apple-touch-icon.png": brandAsset("apple-touch-icon.png", "image/png"),
+  "/safari-pinned-tab.svg": brandAsset("safari-pinned-tab.svg", "image/svg+xml"),
+  "/mtnmail-social.png": brandAsset("mtnmail-social.png", "image/png"),
 };
 
 function registerBrandAssets(app: FastifyInstance): void {
-  app.get("/brand.svg", async (_request, reply) => reply.type("image/svg+xml").send(brandIcon));
-  for (const [path, type] of Object.entries(brandAssetTypes)) {
-    const image = readFileSync(new URL(`./assets${path}`, import.meta.url));
+  for (const [path, { type, image }] of Object.entries(brandAssets)) {
     app.get(path, async (_request, reply) => reply.type(type).send(image));
   }
 }
@@ -77,7 +81,7 @@ function registerBrandAssets(app: FastifyInstance): void {
 export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, trustProxy: ["127.0.0.1", "::1"] });
   const dnsUpdates = new Map<string, DnsUpdateProgress>();
-  const publicPaths = new Set(["/", "/agents", "/agents.md", "/llms.txt", "/robots.txt", "/sitemap.xml", "/brand.svg", ...Object.keys(brandAssetTypes)]);
+  const publicPaths = new Set(["/", "/agents", "/agents.md", "/llms.txt", "/robots.txt", "/sitemap.xml", ...Object.keys(brandAssets)]);
   app.addHook("onRequest", (_request, _reply, done) => scoped({}, done));
   app.addHook("onSend", async (request, reply, payload) => {
     if (request.cookies?.mtnmail_admin || request.cookies?.mtnmail_mail || request.headers.authorization || reply.hasHeader("set-cookie")) {
