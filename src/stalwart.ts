@@ -311,11 +311,12 @@ export async function listDomainNames(config: StalwartConfig): Promise<string[]>
   return rows.flatMap((row) => (typeof row.name === "string" ? [row.name] : []));
 }
 
-export async function verifyMailboxPassword(config: StalwartConfig, address: string, password: string): Promise<boolean> {
+export async function verifyMailboxPassword(config: StalwartConfig, address: string, password: string, accountId: string): Promise<boolean> {
   let response: Response;
   try {
     response = await fetch(`${config.url}/jmap/session`, {
       headers: { authorization: basic(address, password) },
+      redirect: "error",
       signal: AbortSignal.timeout(10000),
     });
   } catch (error) {
@@ -324,7 +325,8 @@ export async function verifyMailboxPassword(config: StalwartConfig, address: str
   }
   if (response.status === 401 || response.status === 403) return false;
   if (!response.ok) throw new StalwartFailure(502, `The mail server rejected sign-in (${response.status}).`);
-  return true;
+  const session = await response.json() as { primaryAccounts?: Record<string, string> };
+  return session?.primaryAccounts?.[MAIL] === accountId;
 }
 
 type MailRole = "inbox" | "sent" | "drafts";

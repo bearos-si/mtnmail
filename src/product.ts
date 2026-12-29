@@ -6,11 +6,12 @@ import { acceptStripeEvent, applyStripeEvent, BillingError, hasActiveSubscriptio
 import type { Config, StripeConfig } from "./config.js";
 import { createIdentityClient, IdentityError } from "./identity.js";
 import { usageForMailbox } from "./quota.js";
-import { openSession, publicCookie, readSession, throttleLogin } from "./sessions.js";
+import { setCustomerScope } from "./db.js";
+import { assertCsrf, openSession, publicCookie, readSession, throttleLogin } from "./sessions.js";
 import { usersPage, verificationPage, type AccountView } from "./site.js";
 import { escapeHtml } from "./pages.js";
 import { sendTransactionalEmail } from "./brevo.js";
-import { activeStripe, AppError, authenticateAdmin, capacity, createApiKey, createDomain, createMailbox, deleteMailbox, getDomain, linkIdentityAdmin, listDomains, listMailboxes, publicDnsObservation, recordsFor, registerAdmin, removeDomain, requireOpenSignup, requirePasswordConfirmation, revokeApiKey, setApiAccess, setMailboxPassword, signupIsOpen } from "./service.js";
+import { activeStripe, AppError, authenticateAdmin, authenticateMailbox, mailboxApiKeys, capacity, createApiKey, createDomain, createMailbox, deleteMailbox, getDomain, linkIdentityAdmin, listDomains, listMailboxes, publicDnsObservation, recordsFor, registerAdmin, removeDomain, requireOpenSignup, requirePasswordConfirmation, revokeApiKey, setApiAccess, setMailboxPassword, signupIsOpen } from "./service.js";
 
 function asApp(error: unknown): never {
   if (error instanceof IdentityError || error instanceof BillingError) throw new AppError(error.status, error.message);
@@ -19,6 +20,38 @@ function asApp(error: unknown): never {
 
 async function admin(db: pg.Pool, request: FastifyRequest) {
   return readSession(db, "admin", request.cookies.mtnmail_admin);
+}
+
+async function keyMailbox(db: pg.Pool, config: Config, request: FastifyRequest): Promise<string> {
+  if (!config.stalwart) {
+    const session = await readSession(db, "mailbox", request.cookies.mtnmail_mail);
+    if (!session?.mailboxId) throw new AppError(401, "Sign in to the mailbox first.");
+    if (request.method !== "GET") assertCsrf(session, request.headers["x-mtnmail-csrf"]);
+    return session.mailboxId;
+  }
+
+  // Webmail already sends these credentials to JMAP. Never take the mailbox ID from the form,
+  // an ambient cookie or the domain administrator's session.
+  const { authorization, origin, "sec-fetch-site": site } = request.headers;
+  const encoded = authorization?.match(/^Basic ([a-z0-9+/]+=*)$/i)?.[1];
+  if (!encoded) throw new AppError(401, "Sign in to webmail to manage API keys.");
+  if (request.headers["x-mtnmail-webmail"] !== "1" ||
+      (origin !== undefined && origin !== new URL(config.publicOrigin).origin) ||
+      (site !== undefined && site !== "same-origin")) {
+    throw new AppError(403, "Open Settings in MTNMail webmail and try again.");
+  }
+  const credentials = Buffer.from(encoded, "base64").toString("utf8");
+  const separator = credentials.indexOf(":");
+  if (separator <= 0 || separator === credentials.length - 1 || credentials.includes("\0")) {
+    throw new AppError(401, "Sign in with your full mailbox address and password.");
+  }
+  const address = credentials.slice(0, separator).trim().toLowerCase();
+  if (!(await throttleLogin(db, request.ip, address, "/mail/login"))) {
+    throw new AppError(429, "Too many requests. Try again in a minute.");
+  }
+  const mailbox = await authenticateMailbox(db, address, credentials.slice(separator + 1), config);
+  setCustomerScope({ mailbox: mailbox.id });
+  return mailbox.id;
 }
 
 function field(body: unknown, key: string): string {
@@ -383,16 +416,21 @@ export async function registerProduct(app: FastifyInstance, db: pg.Pool, config:
     return { ok: true };
   });
 
+  app.get("/v1/me/api-keys", async (request) => {
+    return mailboxApiKeys(db, await keyMailbox(db, config, request));
+  });
+
   app.post("/v1/me/api-keys", async (request) => {
-    const session = await readSession(db, "mailbox", request.cookies.mtnmail_mail);
-    if (!session?.mailboxId) throw new AppError(401, "Sign in to the mailbox first.");
-    return createApiKey(db, { mailboxId: session.mailboxId }, session.mailboxId);
+    const mailboxId = await keyMailbox(db, config, request);
+    const description = field(request.body, "description");
+    return createApiKey(db, { mailboxId }, mailboxId, config.stalwart ? description : description || undefined);
   });
 
   app.delete("/v1/me/api-keys/:id", async (request) => {
-    const session = await readSession(db, "mailbox", request.cookies.mtnmail_mail);
-    if (!session?.mailboxId) throw new AppError(401, "Sign in to the mailbox first.");
-    await revokeApiKey(db, { mailboxId: session.mailboxId }, (request.params as { id: string }).id);
+    const mailboxId = await keyMailbox(db, config, request);
+    const { id } = request.params as { id: string };
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) throw new AppError(404, "That key does not exist.");
+    await revokeApiKey(db, { mailboxId }, id);
     return { ok: true };
   });
 

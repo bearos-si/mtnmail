@@ -864,9 +864,52 @@ export async function createMailbox(db: pg.Pool, adminId: string, domainId: stri
   }
 }
 
-export async function createApiKey(db: Db, owner: { adminId?: string; mailboxId?: string }, mailboxId: string): Promise<{ id: string; secret: string; prefix: string }> {
+export async function mailboxApiKeys(db: Db, mailboxId: string) {
+  const result = await db.query<{
+    api_access: string; id: string | null; description: string; created_at: Date; creator: string;
+  }>(
+    `SELECT m.api_access, k.id, COALESCE(k.description, k.prefix || '…') AS description, k.created_at, k.creator
+     FROM mailboxes m LEFT JOIN api_keys k ON k.mailbox_id = m.id AND k.revoked_at IS NULL
+     WHERE m.id = $1 AND m.status = 'active' ORDER BY k.created_at DESC`,
+    [mailboxId],
+  );
+  if (!result.rows.length) throw new AppError(404, "That mailbox does not exist.");
+  return {
+    locked: result.rows[0]!.api_access === "locked",
+    keys: result.rows.flatMap(({ id, description, created_at, creator }) =>
+      id ? [{ id, description, createdAt: created_at, creator }] : []),
+  };
+}
+
+// Take the mailbox row lock before changing keys so an admin lock cannot miss a concurrent creation.
+async function keyTransaction<T>(pool: pg.Pool, run: (db: pg.PoolClient) => Promise<T>): Promise<T> {
+  const db = await pool.connect();
+  try {
+    await db.query("BEGIN");
+    const result = await run(db);
+    await db.query("COMMIT");
+    return result;
+  } catch (error) {
+    await db.query("ROLLBACK");
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
+type KeyOwner = { adminId: string; mailboxId?: never } | { mailboxId: string; adminId?: never };
+
+export async function createApiKey(pool: pg.Pool, owner: KeyOwner, mailboxId: string, description?: string) {
+  const name = description?.trim();
+  if (description !== undefined && (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name))) {
+    throw new AppError(400, "Enter a key name of 1 to 200 characters.");
+  }
+  return keyTransaction(pool, (db) => insertApiKey(db, owner, mailboxId, name));
+}
+
+async function insertApiKey(db: pg.PoolClient, owner: KeyOwner, mailboxId: string, name?: string) {
   const mailbox = await db.query<{ id: string; admin_id: string; api_access: string; address: string }>(
-    "SELECT id, admin_id, api_access, address FROM mailboxes WHERE id = $1 AND status = 'active'",
+    "SELECT id, admin_id, api_access, address FROM mailboxes WHERE id = $1 AND status = 'active' FOR UPDATE",
     [mailboxId],
   );
   const row = mailbox.rows[0];
@@ -878,8 +921,8 @@ export async function createApiKey(db: Db, owner: { adminId?: string; mailboxId?
   const secret = `mtn_${randomToken(32)}`;
   const prefix = secret.slice(0, 12);
   const inserted = await db.query<{ id: string }>(
-    `INSERT INTO api_keys (mailbox_id, creator, secret_hash, prefix, admin_id) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-    [row.id, creator, sha256(secret), prefix, row.admin_id],
+    `INSERT INTO api_keys (mailbox_id, creator, secret_hash, prefix, admin_id, description) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+    [row.id, creator, sha256(secret), prefix, row.admin_id, name ?? null],
   );
   await audit(db, owner.adminId ?? owner.mailboxId ?? "mailbox", "apikey.create", inserted.rows[0]!.id, row.address);
   return { id: inserted.rows[0]!.id, secret, prefix };
@@ -902,17 +945,17 @@ export async function revokeApiKey(db: Db, actor: { adminId?: string; mailboxId?
   await audit(db, actor.adminId ?? actor.mailboxId ?? "mailbox", "apikey.revoke", keyId);
 }
 
-export async function setApiAccess(db: Db, adminId: string, mailboxId: string, access: "allowed" | "locked"): Promise<void> {
-  const updated = await db.query("UPDATE mailboxes SET api_access = $3 WHERE id = $1 AND admin_id = $2 AND status = 'active'", [
-    mailboxId,
-    adminId,
-    access,
-  ]);
-  if (updated.rowCount !== 1) throw new AppError(404, "That mailbox does not exist.");
-  if (access === "locked") {
-    await db.query("UPDATE api_keys SET revoked_at = now() WHERE mailbox_id = $1 AND revoked_at IS NULL", [mailboxId]);
-  }
-  await audit(db, adminId, "mailbox.api_access", mailboxId, access);
+export async function setApiAccess(pool: pg.Pool, adminId: string, mailboxId: string, access: "allowed" | "locked"): Promise<void> {
+  await keyTransaction(pool, async (db) => {
+    const updated = await db.query("UPDATE mailboxes SET api_access = $3 WHERE id = $1 AND admin_id = $2 AND status = 'active'", [
+      mailboxId, adminId, access,
+    ]);
+    if (updated.rowCount !== 1) throw new AppError(404, "That mailbox does not exist.");
+    if (access === "locked") {
+      await db.query("UPDATE api_keys SET revoked_at = now() WHERE mailbox_id = $1 AND revoked_at IS NULL", [mailboxId]);
+    }
+    await audit(db, adminId, "mailbox.api_access", mailboxId, access);
+  });
 }
 
 export async function authenticateMailbox(db: Db, addressRaw: string, password: string, config: Config): Promise<{ id: string; address: string }> {
@@ -924,12 +967,12 @@ export async function authenticateMailbox(db: Db, addressRaw: string, password: 
     [address],
   ));
   const row = found.rows[0];
-  if (!row) throw new AppError(401, "The address or password is wrong.");
+  if (!row || (config.stalwart && !row.stalwart_id)) throw new AppError(401, "The address or password is wrong.");
   if (row.stalwart_id) {
     if (!config.stalwart) throw new AppError(503, "Mailbox sign-in is temporarily unavailable.");
     let ok = false;
     try {
-      ok = await verifyMailboxPassword(config.stalwart, row.address, password);
+      ok = await verifyMailboxPassword(config.stalwart, row.address, password, row.stalwart_id);
     } catch (error) {
       mailError(error);
     }

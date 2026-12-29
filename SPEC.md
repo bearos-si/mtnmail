@@ -24,7 +24,7 @@ Two kinds of person use the same site, plus a superadmin who does not.
 
 **Mailbox user.** Does not create an Mtnmail account. Someone who has the address `east@asdfs.site` and the password the admin set opens the public app, signs in with that address and password, and uses mail and calendar there. They can create an API key for themselves when the admin has not locked API access on that mailbox.
 
-**AI agent.** Uses `east@asdfs.site` plus an API key. It connects to `https://app.<platform-domain>/mcp` and can read and send mail and use the calendar, inside the send cap. It cannot administer the domain, create addresses, or see billing.
+**AI agent.** Uses a mailbox API key at `https://mtnemail.org/mcp` to read and send mail and use the calendar within the send cap. It cannot administer the domain, create addresses, or see billing.
 
 **Superadmin.** A separate account that exists only on the server. The dashboard and its API listen on localhost. See [§12](#12-superadmin).
 
@@ -33,7 +33,7 @@ Example:
 1. A person creates an Mtnmail account and verifies `asdfs.site`.
 2. They create `east@asdfs.site` with a password. Stripe starts a 3-day trial for that seat, then charges $1 per month.
 3. East signs in at the public app with `east@asdfs.site` and that password.
-4. The admin, or East, generates an API key. An agent signs in with that address and key and uses mail and calendar. The admin can revoke either key.
+4. The admin or East generates an API key. The agent uses the key to access East’s mail and calendar. The admin can revoke either key.
 
 The domain admin's Google or email login is not a mailbox. Reading `east@asdfs.site` requires East's password or East's API key. The admin can reset that password and revoke any key. The admin cannot open the mailbox by using the admin session alone.
 
@@ -110,11 +110,11 @@ Password reset for this account is sent by Identity Platform. Domain-verified no
 
 ### Mailbox sign-in
 
-The form asks for the full address and the mailbox password (`east@asdfs.site`). The app checks that password with Stalwart over localhost and then sets a separate httpOnly mailbox session. The browser never receives the Stalwart admin credential and never talks to Stalwart directly.
+Hosted webmail at `/mtnmail/` asks for the full address and mailbox password. It authenticates with Stalwart through the same-origin JMAP proxy. Hosted `/mail` and `/mail/login` redirect to this sign-in. The browser never receives the Stalwart admin credential.
 
 The mailbox session opens mail and calendar for that address only. It can create or revoke that mailbox's own API key when API access is allowed. It does not show domain settings, other mailboxes, or billing.
 
-The UI labels the forms **Admin sign in** and **Mail sign in**.
+Domain management at `/users` has a separate sign-in.
 
 ## 5. Domain verification
 
@@ -222,15 +222,7 @@ Adding those clients later is a small follow-up, not a rewrite. Stalwart already
 
 ### Customer agents
 
-Hosted MCP at `https://app.<platform-domain>/mcp`.
-
-The UI shows, for a mailbox:
-
-- Server: `https://app.<platform-domain>/mcp`
-- Username: `east@asdfs.site`
-- API key: the secret shown once
-
-The agent sends the address and the API key on each request. Mtnmail checks the key, then calls JMAP as that mailbox. The mailbox password is rejected in the agent config.
+In **Webmail → Settings → API keys**, name a key and select **Generate API key**. The secret is shown once. Agents send `Authorization: Bearer mtn_…` to `https://mtnemail.org/mcp`. MTNMail identifies the mailbox from the key and checks access on every tool call. See the [agent setup guide](docs/agent-setup.md).
 
 | Area | Tools |
 | --- | --- |
@@ -257,7 +249,7 @@ Stalwart is given a flat directory. It is not told which human owns which domain
 | Admin starts verifying `asdfs.site` | One domain named `asdfs.site`, plus one DKIM key for selector `mtnmail` | Which admin owns it |
 | Admin creates `east@asdfs.site` | One user account on that domain, a password, disk quota 1 GiB, permission to use mail and calendar only | That this person is, or is not, an admin |
 | A second founder verifies `other.example` | Another domain and, later, other accounts | Any link to `asdfs.site` |
-| Admin revokes a key | Delete that one account API key | Anything about other accounts |
+| Admin revokes an MCP key | No Stalwart write. MTNMail records revocation in PostgreSQL. | The MCP key |
 
 Those writes use Stalwart's localhost management API, the same family of account calls Bearmail already uses to set a password and `maxDiskQuota`. Each call names one domain or one account. Adding `other.example` does not reinstall the server, does not replace `/var/lib/stalwart`, and does not reload another customer's password or key.
 
@@ -424,7 +416,7 @@ A daily job re-reads Brevo for every verified domain. A domain whose flags flip 
 | `domains` | Admin id, name, state `verifying` or `verified` or `removing` or `removed`, Brevo flags, Stalwart domain id, DKIM selector and private key reference. |
 | `dns_checks` | Last observed MX, SPF, DKIM, DMARC, and Brevo records. |
 | `mailboxes` | Admin id, domain id, address, Stalwart account id, disk quota, status, `api_access` of `allowed` or `locked`. |
-| `api_keys` | Mailbox id, creator `admin` or `mailbox`, Stalwart key id, label, hash, revoked time. The secret is not stored after the create response. |
+| `api_keys` | Mailbox and admin IDs, creator `admin` or `mailbox`, description, prefix, hash, revoked time. The secret is returned only at creation. |
 | `subscriptions` | Stripe customer id, subscription id, quantity, trial end. |
 | `usage_buckets`, `usage_reservations`, `usage_events` | Daily, weekly, internal, and platform counters. |
 | `abuse_events` | Webhooks and suspension decisions. |
@@ -455,11 +447,12 @@ Public admin session:
 | `GET` | `/v1/capacity` | Whether the public capacity notice is on. |
 | `POST` | `/v1/brevo/events/:secret` | Brevo outbound webhook. No customer session. The secret is the authentication. |
 
-Mailbox session:
+Hosted webmail uses the signed-in mailbox’s Basic authorization and `X-MTNMail-Webmail: 1` on same-origin requests. MTNMail verifies the primary JMAP mail account before accessing keys. Local fallback sessions use a mailbox cookie and a CSRF header for writes.
 
 | Method | Path | Effect |
 | --- | --- | --- |
-| `POST` | `/v1/me/api-keys` | Create a key when `api_access` is `allowed`. |
+| `GET` | `/v1/me/api-keys` | List active MCP key metadata and the mailbox API lock status. |
+| `POST` | `/v1/me/api-keys` | Create a named `mtn_` key for MCP when `api_access` is `allowed`. |
 | `DELETE` | `/v1/me/api-keys/:id` | Revoke a key this mailbox created. |
 
 Superadmin routes exist only on `127.0.0.1:9090` and are listed in [§12](#12-superadmin).

@@ -4,11 +4,18 @@ Share this guide with your agent. A mailbox API key lets it use that mailbox’s
 
 ## Set up the connection
 
-1. Sign in to [Manage domains](https://mtnemail.org/users), open your domain, and choose **Manage mailbox → Create API key** for the address you want to connect. You can also sign in directly to the [mailbox](https://mtnemail.org/mail) and select **Create API key**. MTNMail shows the full key once. It starts with `mtn_`.
-2. In your agent’s MCP or custom tool settings, enter `https://mtnemail.org/mcp` as the server URL. Choose an HTTP connection that supports JSON responses and custom headers. Set the `Authorization` header to `Bearer YOUR_MAILBOX_API_KEY`, using the full key in your agent’s private secret settings.
-3. Ask your agent to call `whoami`. Confirm it returns the mailbox you meant to connect before asking it to read or change anything.
+1. Open [Webmail settings](https://mtnemail.org/mtnmail/settings#api-keys). If prompted, sign in with your full mailbox address and password. Check the address shown under **API keys**.
+2. In **Settings → API keys**, name the key after your agent and choose **Generate API key**. Select **Copy API key** and save the full `mtn_` key in your agent’s private settings. MTNMail shows it only once.
+3. In the agent’s MCP settings, choose HTTP with JSON responses. Set the server URL to `https://mtnemail.org/mcp` and the `Authorization` header to `Bearer YOUR_MAILBOX_API_KEY`. Replace `YOUR_MAILBOX_API_KEY` with the saved key. Keep the space after `Bearer`.
+4. Ask the agent to call `whoami`. Check that it returns the intended mailbox address before asking it to read or change anything.
 
-Share the guide link separately from the key. Put the key only in the agent’s private configuration. If a key is exposed, a domain admin can use **Manage mailbox → Lock API** to revoke the mailbox’s keys. Unlock API access before creating a replacement.
+Share this guide with your agent. Keep your mailbox password and API key out of chat. Each key allows the agent to read and send email and change calendar events.
+
+## Manage access
+
+- To disconnect one agent or replace a lost key, open **Settings → API keys** and choose **Revoke** beside its name. Create a new key if needed.
+- Existing `mtn_` keys still work. Older mail keys cannot connect to MCP. Generate a new key in webmail and keep the older one only if another tool still uses it.
+- If API access is locked, ask your domain administrator to unlock it. Administrators can create keys in [Manage domains](https://mtnemail.org/users) under **Manage mailbox → Create API key**. Only administrators can revoke those keys. **Lock API** revokes all MCP keys for the mailbox.
 
 ## What your agent can do
 

@@ -4,7 +4,7 @@
 
 - [README.md](README.md) covers local setup. [SPEC.md](SPEC.md) records the product design. [deploy/launch.md](deploy/launch.md) is the deployment and signup runbook.
 - MTNMail is a Node.js 22+ TypeScript and Fastify app. `src/main.ts` starts the public app, the localhost superadmin dashboard, the SMTP gate, and maintenance jobs.
-- Public entry points are `/` for the landing page, `/users` for domain and billing management, `/mtnmail/` for hosted webmail, and `/mcp` for mailbox-scoped agent access. The app serves fallback webmail at `/mail`.
+- Public entry points are `/` for the landing page, `/users` for domain and billing management, `/mtnmail/` for hosted webmail, and `/mcp` for mailbox-scoped agent access. Hosted webmail manages MCP keys in Settings. With Stalwart configured, `/mail` and `/mail/login` redirect to webmail. Local development without Stalwart serves fallback webmail at `/mail`.
 - Stalwart owns production mail and calendars. Webmail and MCP use the same store. PostgreSQL owns accounts, domain setup, sessions, API-key hashes, billing, the quota ledger, and cleanup jobs. Local development can use fake Brevo and PostgreSQL-backed mail.
 
 ## Development and tests

@@ -191,11 +191,19 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     }
     return reply.redirect(contactSent, 303);
   });
-  for (const path of ["/mtnmail", "/mtnmail/"]) {
-    app.get<{ Querystring: { address?: string } }>(path, async (request, reply) => {
-      const address = typeof request.query.address === "string" ? request.query.address.slice(0, 254) : "";
-      return reply.redirect(address ? `/mail/login?address=${encodeURIComponent(address)}` : "/mail");
-    });
+  if (config.stalwart) {
+    // Caddy serves the hosted client. Keep old bookmarks working without a second mailbox session.
+    for (const path of ["/mail", "/mail/", "/mail/login", "/mail/login/"]) {
+      app.get<{ Querystring: { address?: string } }>(path, async (request, reply) => {
+        const address = typeof request.query.address === "string" ? request.query.address.slice(0, 254) : "";
+        return reply.redirect(address ? `/mtnmail/?address=${encodeURIComponent(address)}` : "/mtnmail/");
+      });
+    }
+    for (const path of ["/mail/login", "/mail/api-keys", "/mail/send", "/mail/events", "/mail/logout"]) {
+      app.post(path, async (_request, reply) => reply.redirect(path === "/mail/api-keys" ? "/mtnmail/settings" : "/mtnmail/", 303));
+    }
+  } else {
+    registerFallbackMail(app, db, config);
   }
 
   app.get("/login", async (_request, reply) => reply.redirect("/users?view=signin"));
@@ -454,6 +462,58 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     return reply.redirect(`/domains/${mailbox.rows[0]?.domain_id ?? ""}`);
   });
 
+  app.post("/mcp", async (request, reply) => {
+    const body = (request.body ?? {}) as { jsonrpc?: string; id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+    try {
+      const result = await handleMcp(db, config, request.headers.authorization, body);
+      return { jsonrpc: "2.0", id: body.id ?? null, result };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Request failed.";
+      return reply.code(200).send({ jsonrpc: "2.0", id: body.id ?? null, error: { code: -32000, message } });
+    }
+  });
+
+  app.post("/v1/brevo/events/:secret", async (request) => {
+    const params = request.params as { secret: string };
+    const body = (request.body ?? {}) as { id?: unknown; event?: unknown; sender_email?: unknown; email?: unknown };
+    return asSystem(() => svc.acceptBrevoEvent(db, params.secret, body));
+  });
+
+  await registerProduct(app, db, config);
+  return app;
+}
+
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const given = header?.replace(/^Bearer\s+/i, "").trim() ?? "";
+  const left = Buffer.from(given);
+  const right = Buffer.from(token);
+  return left.length > 0 && left.length === right.length && timingSafeEqual(left, right);
+}
+
+function isLoopback(request: FastifyRequest): boolean {
+  const ip = request.ip;
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+async function requireAdmin(db: pg.Pool, request: FastifyRequest): Promise<Session> {
+  const session = await adminSession(db, request);
+  if (!session?.adminId) throw new AppError(401, "Sign in as an admin.");
+  return session;
+}
+
+async function adminEmail(db: pg.Pool, adminId: string): Promise<string> {
+  const result = await db.query<{ email: string }>("SELECT email FROM admins WHERE id = $1", [adminId]);
+  return result.rows[0]?.email ?? "";
+}
+
+function registerFallbackMail(app: FastifyInstance, db: pg.Pool, config: Config) {
+  for (const path of ["/mtnmail", "/mtnmail/"]) {
+    app.get<{ Querystring: { address?: string } }>(path, async (request, reply) => {
+      const address = typeof request.query.address === "string" ? request.query.address.slice(0, 254) : "";
+      return reply.redirect(address ? `/mail/login?address=${encodeURIComponent(address)}` : "/mail");
+    });
+  }
+
   app.get<{ Querystring: { address?: string } }>("/mail/login", async (request, reply) => {
     const address = typeof request.query.address === "string" ? request.query.address.slice(0, 254) : "";
     return reply.type("text/html").send(pages.mailLoginPage("", address));
@@ -511,17 +571,6 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     );
   });
 
-  app.post("/mcp", async (request, reply) => {
-    const body = (request.body ?? {}) as { jsonrpc?: string; id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
-    try {
-      const result = await handleMcp(db, config, request.headers.authorization, body);
-      return { jsonrpc: "2.0", id: body.id ?? null, result };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Request failed.";
-      return reply.code(200).send({ jsonrpc: "2.0", id: body.id ?? null, error: { code: -32000, message } });
-    }
-  });
-
   app.post("/mail/events", async (request, reply) => {
     const session = await readSession(db, "mailbox", request.cookies.mtnmail_mail);
     if (!session?.mailboxId) return reply.redirect("/mail/login");
@@ -544,38 +593,6 @@ export async function buildApp(db: pg.Pool, config: Config): Promise<FastifyInst
     reply.clearCookie("mtnmail_mail", { path: "/" });
     return reply.redirect("/mail/login");
   });
-
-  app.post("/v1/brevo/events/:secret", async (request) => {
-    const params = request.params as { secret: string };
-    const body = (request.body ?? {}) as { id?: unknown; event?: unknown; sender_email?: unknown; email?: unknown };
-    return asSystem(() => svc.acceptBrevoEvent(db, params.secret, body));
-  });
-
-  await registerProduct(app, db, config);
-  return app;
-}
-
-function bearerMatches(header: string | undefined, token: string): boolean {
-  const given = header?.replace(/^Bearer\s+/i, "").trim() ?? "";
-  const left = Buffer.from(given);
-  const right = Buffer.from(token);
-  return left.length > 0 && left.length === right.length && timingSafeEqual(left, right);
-}
-
-function isLoopback(request: FastifyRequest): boolean {
-  const ip = request.ip;
-  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
-}
-
-async function requireAdmin(db: pg.Pool, request: FastifyRequest): Promise<Session> {
-  const session = await adminSession(db, request);
-  if (!session?.adminId) throw new AppError(401, "Sign in as an admin.");
-  return session;
-}
-
-async function adminEmail(db: pg.Pool, adminId: string): Promise<string> {
-  const result = await db.query<{ email: string }>("SELECT email FROM admins WHERE id = $1", [adminId]);
-  return result.rows[0]?.email ?? "";
 }
 
 async function renderMail(db: pg.Pool, config: Config, session: Session, error: string, notice: string, revealedKey: string | null) {

@@ -1329,6 +1329,78 @@ test("a spam webhook suspends the sending admin and ignores a repeat", async () 
   assert.equal((stranger.json() as { action: string }).action, "recorded");
 });
 
+test("hosted webmail uses one sign-in and issues mailbox-scoped, revocable MCP keys", async (t) => {
+  const first = await verifiedMailbox("first@example.com", "first.example", "alex");
+  const second = await verifiedMailbox("second@example.com", "second.example", "alex");
+  const fixture = { url: "http://127.0.0.1:7777", adminUser: "fixture", adminPassword: "fixture" };
+  const hosted = await buildApp(pool, { ...config, stalwart: fixture });
+  t.after(() => hosted.close());
+  for (const path of ["/mail", "/mail/", "/mail/login", "/mail/login/"]) {
+    const response = await hosted.inject(path + "?address=alex%40first.example&other=discard");
+    assert.equal(response.headers.location, "/mtnmail/?address=alex%40first.example");
+  }
+  const old = await hosted.inject({ method: "POST", url: "/mail/login", payload: { address: first.address, password: "discard" } });
+  assert.equal(old.statusCode, 303);
+  assert.equal(old.headers.location, "/mtnmail/");
+  assert.equal(old.cookies.length, 0);
+
+  const basic = (address: string) => "Basic " + Buffer.from(address + ":tést:pass").toString("base64");
+  const primary = (id: string) => Response.json({ primaryAccounts: { "urn:ietf:params:jmap:mail": id } });
+  const { rows: [mailbox] } = await pool.query("UPDATE mailboxes SET stalwart_id='one' WHERE address=$1 RETURNING id", [first.address]);
+  await pool.query("UPDATE mailboxes SET stalwart_id='two' WHERE address=$1", [second.address]);
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    assert.equal(input, fixture.url + "/jmap/session");
+    const header = new Headers(init.headers).get("authorization");
+    if (header === basic(first.address)) return primary("one");
+    if (header === basic(second.address)) return primary("two");
+    return new Response(null, { status: 401 });
+  });
+  const url = "/v1/me/api-keys";
+  const headers = { authorization: basic(first.address), "x-mtnmail-webmail": "1", origin: new URL(config.publicOrigin).origin };
+  const other = { ...headers, authorization: basic(second.address) };
+  const create = (description: string) => hosted.inject({ method: "POST", url, headers, payload: { description } });
+  const whoami = async (secret: string) => (await hosted.inject({
+    method: "POST", url: "/mcp", headers: { authorization: "Bearer " + secret },
+    payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } },
+  })).json();
+  const anon = await hosted.inject({ url, headers: { cookie: first.auth.cookie } });
+  assert.equal(anon.statusCode, 401);
+  assert.equal(anon.headers["www-authenticate"], undefined);
+  assert.equal((await hosted.inject({ url, headers: { authorization: headers.authorization } })).statusCode, 403);
+  assert.equal((await hosted.inject({ url, headers: { ...headers, origin: "https://other.example" } })).statusCode, 403);
+  const rejected = "Basic " + Buffer.from(second.address + ":expired").toString("base64");
+  assert.equal((await hosted.inject({ url, headers: { ...headers, authorization: rejected } })).statusCode, 401);
+  await pool.query("UPDATE mailboxes SET stalwart_id='wrong' WHERE address=$1", [second.address]);
+  assert.equal((await hosted.inject({ url, headers: other })).statusCode, 401);
+  await pool.query("UPDATE mailboxes SET stalwart_id='two' WHERE address=$1", [second.address]);
+  assert.equal((await create("  ")).statusCode, 400);
+  assert.equal((await create("a".repeat(201))).statusCode, 400);
+  const created = await create("  Planner  ");
+  assert.equal(created.statusCode, 200, created.body);
+  assert.equal(created.headers["cache-control"], "no-store");
+  assert.equal(created.cookies.length, 0);
+  const { id, secret } = created.json();
+  assert.match(secret, /^mtn_/);
+  assert.equal(JSON.parse((await whoami(secret)).result.content[0].text).address, first.address);
+  const list = await hosted.inject({ url, headers });
+  assert.equal(list.json().keys[0].description, "Planner");
+  assert.deepEqual(Object.keys(list.json().keys[0]).sort(), ["createdAt", "creator", "description", "id"]);
+  assert.ok(!list.body.includes(secret));
+  assert.deepEqual((await hosted.inject({ url, headers: other })).json(), { keys: [], locked: false });
+  assert.equal((await hosted.inject({ method: "DELETE", url: url + "/" + id, headers: other })).statusCode, 404);
+  assert.equal((await hosted.inject({ method: "DELETE", url: url + "/" + id, headers })).statusCode, 200);
+  assert.ok((await whoami(secret)).error);
+  const adminKey = await json("POST", `/mailboxes/${mailbox.id}/api-keys`, first.auth.cookie, first.auth.csrf, {});
+  assert.equal((await hosted.inject({ url, headers })).json().keys[0].creator, "admin");
+  assert.equal((await hosted.inject({ method: "DELETE", url: url + "/" + adminKey.json().id, headers })).statusCode, 403);
+  const locked = await json("POST", `/mailboxes/${mailbox.id}/api-access`, first.auth.cookie, first.auth.csrf,
+    { access: "locked", csrf: first.auth.csrf });
+  assert.equal(locked.statusCode, 302);
+  assert.deepEqual((await hosted.inject({ url, headers })).json(), { keys: [], locked: true });
+  assert.equal((await create("Locked")).statusCode, 403);
+  assert.ok((await whoami(adminKey.json().secret)).error);
+});
+
 test("the mailbox user can create a key and the admin can revoke it", async () => {
   const setup = await verifiedMailbox("gia@example.com", "gia.example", "gia");
   const login = await app.inject({
@@ -1341,6 +1413,8 @@ test("the mailbox user can create a key and the admin can revoke it", async () =
   const mailCookie = login.cookies.find((item) => item.name === "mtnmail_mail");
   assert.ok(mailCookie);
   const csrf = (login.json() as { csrf: string }).csrf;
+  const missingCsrf = await json("POST", "/v1/me/api-keys", `mtnmail_mail=${mailCookie.value}`, "", {});
+  assert.equal(missingCsrf.statusCode, 403);
   const created = await json("POST", "/mail/api-keys", `mtnmail_mail=${mailCookie.value}`, csrf, {});
   assert.equal(created.statusCode, 200, created.body);
   assert.match((created.json() as { secret: string }).secret, /^mtn_/);

@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
 );
 
 CREATE INDEX IF NOT EXISTS api_keys_mailbox ON api_keys (mailbox_id);
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS description text;
 
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash text PRIMARY KEY,

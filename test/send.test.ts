@@ -184,6 +184,12 @@ test("the agent guide connects a mailbox key and MCP honors account suspension",
   assert.equal(markdown.statusCode, 200);
   assert.match(markdown.headers["content-type"] ?? "", /^text\/markdown/);
   assert.ok(markdown.body.includes(`${config.publicOrigin}/mcp`));
+  for (const page of [guide, markdown]) {
+    assert.ok(page.body.includes(`${config.publicOrigin}/mtnmail/settings#api-keys`));
+    assert.match(page.body, /Settings → API keys/);
+    assert.match(page.body, /Generate API key/);
+    assert.doesNotMatch(page.body, /\/mail\/login/);
+  }
   assert.ok(!guide.body.includes(secret) && !markdown.body.includes(secret));
 
   const requests = [...markdown.body.matchAll(/^mtnmail_rpc '(.+)'$/gm)].map((line) => JSON.parse(line[1]!));
